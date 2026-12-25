@@ -1,0 +1,39 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || vars.UNICI_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      UNICI_WORKER_NAME: ${{ vars.UNICI_WORKER_NAME || 'unici' }}
+      UNICI_D1_NAME: ${{ vars.UNICI_D1_NAME || 'unici' }}
+      UNICI_D1_DATABASE_ID: ${{ vars.UNICI_D1_DATABASE_ID }}
+      UNICI_CRON_SCHEDULE: ${{ vars.UNICI_CRON_SCHEDULE || '* * * * *' }}
+      LIBSQL_URL: ${{ vars.LIBSQL_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+      - name: Apply D1 migrations
+        if: env.LIBSQL_URL == ''
+        run: pnpm run db:migrate
+      - run: pnpm run deploy

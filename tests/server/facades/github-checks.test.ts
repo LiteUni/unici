@@ -1,0 +1,175 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildCheckRunPayloads,
+  createGitHubAppTokenProvider,
+  fetchCheckRunAnnotations,
+  projectEvaluationChecks,
+} from "../../../src/server/facades/github-checks.ts";
+import type { Build } from "../../../src/shared/protocol.ts";
+
+function makeBuild(index: number, overrides?: Partial<Build>): Build {
+  return {
+    id: `bld-${index}`,
+    evaluationId: "eval-1",
+    projectId: "proj-1",
+    jobsetId: "js-1",
+    attrPath: `packages.item${index}`,
+    system: index % 2 === 0 ? "x86_64-linux" : "aarch64-darwin",
+    drvPath: `/nix/store/item${index}.drv`,
+    nixName: `item-${index}`,
+    status: "succeeded",
+    trustTier: "trusted_only",
+    priority: 100,
+    isCached: false,
+    dependsOnDrvPaths: [],
+    currentAttemptId: null,
+    outputs: [],
+    createdAt: 0,
+    updatedAt: 0,
+    finishedAt: 1,
+    ...overrides,
+  };
+}
+
+describe("github checks facade", () => {
+  it("caches GitHub App installation tokens and deduplicates concurrent refreshes", async () => {
+    const pair = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    );
+    const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+    const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...pkcs8))}\n-----END PRIVATE KEY-----`;
+    let fetchCount = 0;
+    const tokens = createGitHubAppTokenProvider({
+      appId: "12345",
+      privateKeyPem: pem,
+      fetchImpl: async () => {
+        fetchCount += 1;
+        return new Response(
+          JSON.stringify({
+            token: "ghs_test_token",
+            expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+          }),
+          { status: 201 },
+        );
+      },
+    });
+
+    const [a, b] = await Promise.all([
+      tokens.getInstallationToken("99"),
+      tokens.getInstallationToken("99"),
+    ]);
+    const c = await tokens.getInstallationToken("99");
+    expect(a).toBe("ghs_test_token");
+    expect(b).toBe("ghs_test_token");
+    expect(c).toBe("ghs_test_token");
+    expect(fetchCount).toBe(1);
+  });
+
+  it("emits individual check runs when <= 15 builds and system summaries when > 15", () => {
+    const small = Array.from({ length: 15 }, (_, idx) => makeBuild(idx));
+    const individual = buildCheckRunPayloads({
+      evaluationId: "eval-1",
+      headSha: "sha-1",
+      builds: small,
+      publicBaseUrl: "https://ci.example.com/",
+    });
+    expect(individual).toHaveLength(15);
+    expect(individual[0]?.details_url).toBe("https://ci.example.com/eval/eval-1");
+
+    const large = Array.from({ length: 16 }, (_, idx) =>
+      makeBuild(idx, {
+        status: idx === 0 ? "failed_build" : "succeeded",
+        attrPath: idx === 0 ? "pkg|pipe" : `pkg.${idx}`,
+      }),
+    );
+    const grouped = buildCheckRunPayloads({
+      evaluationId: "eval-1",
+      headSha: "sha-1",
+      builds: large,
+      publicBaseUrl: "https://ci.example.com",
+    });
+    expect(grouped).toHaveLength(2);
+    expect(grouped.map((entry) => entry.name)).toEqual([
+      "unici (aarch64-darwin)",
+      "unici (x86_64-linux)",
+    ]);
+    const linux = grouped.find((entry) => entry.name === "unici (x86_64-linux)");
+    expect(linux?.conclusion).toBe("failure");
+    expect(linux?.details_url).toBe("https://ci.example.com/eval/eval-1");
+    expect(linux?.output.text).toContain("pkg\\|pipe");
+  });
+
+  it("posts check runs and fetches annotations through GitHub REST API", async () => {
+    const created = await projectEvaluationChecks({
+      repoFullName: "acme/widgets",
+      headSha: "abc",
+      evaluationId: "eval-1",
+      builds: [makeBuild(0)],
+      publicBaseUrl: "https://ci.example.com",
+      token: "ghs_tok",
+      fetchImpl: async (input) => {
+        expect(String(input)).toBe("https://api.github.com/repos/acme/widgets/check-runs");
+        return new Response(JSON.stringify({ id: 77, name: "packages.item0 (x86_64-linux)" }), {
+          status: 201,
+        });
+      },
+    });
+    expect(created).toEqual([{ id: 77, name: "packages.item0 (x86_64-linux)", htmlUrl: null }]);
+
+    const annotations = await fetchCheckRunAnnotations({
+      repoFullName: "acme/widgets",
+      checkRunId: 77,
+      token: "ghs_tok",
+      fetchImpl: async (input) => {
+        expect(String(input)).toBe(
+          "https://api.github.com/repos/acme/widgets/check-runs/77/annotations",
+        );
+        return new Response(
+          JSON.stringify([{ message: "The job was not acquired by Runner of type hosted" }]),
+          { status: 200 },
+        );
+      },
+    });
+    expect(annotations).toHaveLength(1);
+  });
+
+  it("updates existing check runs via PATCH instead of creating duplicates", async () => {
+    const requests: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+    const upsertedIds = new Map<string, number>();
+    const updated = await projectEvaluationChecks({
+      repoFullName: "acme/widgets",
+      headSha: "abc",
+      evaluationId: "eval-1",
+      builds: [makeBuild(0)],
+      publicBaseUrl: "https://ci.example.com",
+      token: "ghs_tok",
+      existingCheckRunIds: new Map([["bld-0", 77]]),
+      onCheckRunUpserted: async (externalId, checkRunId) => {
+        upsertedIds.set(externalId, checkRunId);
+      },
+      fetchImpl: async (input, init) => {
+        requests.push({
+          url: String(input),
+          method: init?.method ?? "GET",
+          body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify({ id: 77, name: "packages.item0 (x86_64-linux)" }), {
+          status: 200,
+        });
+      },
+    });
+    expect(updated[0]?.id).toBe(77);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.method).toBe("PATCH");
+    expect(requests[0]?.url).toBe("https://api.github.com/repos/acme/widgets/check-runs/77");
+    expect(requests[0]?.body.head_sha).toBeUndefined();
+    expect(upsertedIds.get("bld-0")).toBe(77);
+  });
+});

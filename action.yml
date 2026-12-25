@@ -1,0 +1,37 @@
+name: unici
+description: Report Nix evaluation plans, build logs, and job outcomes to a unici server
+inputs:
+  server:
+    description: Base URL of the unici server (for example https://ci.example.com)
+    required: true
+  targets-file:
+    description: Optional path to a pre-evaluated nix-eval-jobs JSON/JSONL or build-plan JSON file
+    required: false
+  attr-roots:
+    description: Optional comma- or newline-separated flake attribute roots to evaluate with nix-eval-jobs
+    required: false
+  cache-urls:
+    description: Optional comma- or newline-separated Nix substituter URLs for evaluation and reporting
+    required: false
+  build-log-file:
+    description: Optional path to a Nix build log file (@nix internal-json or plain text) to upload on completion
+    required: false
+  oidc-audience:
+    description: Optional audience for the GitHub Actions OIDC JWT (defaults to server)
+    required: false
+  flake-ref:
+    description: Optional flake reference to evaluate when targets-file is omitted (defaults to .)
+    required: false
+  job-status:
+    description: Optional final job status override for the post step (succeeded, failed, or cancelled)
+    required: false
+outputs:
+  evaluation-id:
+    description: Evaluation identifier returned by unici
+  state-file:
+    description: Path to the persisted state file shared between main and post steps
+runs:
+  using: node24
+  main: action/dist/main.mjs
+  post: action/dist/post.mjs
+  post-if: always()
