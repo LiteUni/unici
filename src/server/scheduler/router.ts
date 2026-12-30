@@ -13,6 +13,7 @@ import { ProviderError, type ComputeProvider } from "../providers/provider.ts";
 
 export const defaultProviderCooldownMs = 600_000;
 export const defaultClaimTokenTtlSec = 7200;
+export const defaultMaxDispatchAttempts = 3;
 export const defaultBaseMemoryMb = 4096;
 export const defaultBaseDiskGb = 30;
 export const defaultBaseTimeoutSec = 1800;
@@ -76,6 +77,8 @@ export interface DispatchFallbackInput {
   baseTimeoutSec?: number;
   cooldownMs?: number;
   claimTokenTtlSec?: number;
+  maxDispatchAttempts?: number;
+  failedProviderIds?: readonly string[];
   nowMs?: number;
 }
 
@@ -316,8 +319,19 @@ export async function dispatchFallback(
     };
   }
 
+  const failedSet = new Set(input.failedProviderIds ?? []);
+  const freshProviders = selection.eligibleProviders.filter(
+    (provider) => !failedSet.has(provider.id),
+  );
+  // Exclude providers that already failed this build unless no other eligible provider exists
+  const candidates = freshProviders.length > 0 ? freshProviders : selection.eligibleProviders;
+  const maxDispatchAttempts = Math.max(input.maxDispatchAttempts ?? defaultMaxDispatchAttempts, 1);
+
   const triedProviderIds: string[] = [];
-  for (const provider of selection.eligibleProviders) {
+  for (const provider of candidates) {
+    if (triedProviderIds.length >= maxDispatchAttempts) {
+      break;
+    }
     triedProviderIds.push(provider.id);
     const attempt = await createAttempt(input.db, {
       buildId: input.buildId,

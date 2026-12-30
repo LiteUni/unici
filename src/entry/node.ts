@@ -1,4 +1,4 @@
-import { lookup as dnsLookup } from "node:dns";
+import { lookup as dnsLookup, type LookupOptions } from "node:dns";
 import { readFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { resolve } from "node:path";
@@ -22,8 +22,57 @@ import { isDisallowedExternalHost } from "../server/http/url.ts";
 const maxPinnedFetchBytes = 256 * 1024;
 const pinnedFetchTimeoutMs = 5_000;
 
+export interface SafeDidLookupEntry {
+  address: string;
+  family: number;
+}
+
+export function createSafeDidLookup(
+  resolver: typeof dnsLookup = dnsLookup,
+): (
+  hostname: string,
+  options: LookupOptions,
+  callback: (
+    err: NodeJS.ErrnoException | null,
+    address: string | SafeDidLookupEntry[],
+    family?: number,
+  ) => void,
+) => void {
+  return (hostname, options, callback) => {
+    const wantAll = options.all === true;
+    const lookupOpts: LookupOptions & { all: true } = { ...options, all: true };
+    resolver(hostname, lookupOpts, (error, addresses) => {
+      if (error) {
+        callback(error, wantAll ? [] : "", 4);
+        return;
+      }
+      const list = Array.isArray(addresses) ? addresses : [];
+      if (list.length === 0) {
+        callback(new Error(`No DNS records found for ${hostname}`), wantAll ? [] : "", 4);
+        return;
+      }
+      for (const entry of list) {
+        if (isDisallowedExternalHost(entry.address)) {
+          callback(new Error(`Blocked non-public address for ${hostname}`), wantAll ? [] : "", 4);
+          return;
+        }
+      }
+      if (wantAll) {
+        callback(
+          null,
+          list.map((entry) => ({ address: entry.address, family: entry.family })),
+        );
+        return;
+      }
+      const chosen = list[0]!;
+      callback(null, chosen.address, chosen.family);
+    });
+  };
+}
+
 // Validate resolved IPs inside the socket lookup callback to prevent TOCTOU DNS-rebinding SSRF
 function createSafeDidFetch(): typeof fetch {
+  const safeLookup = createSafeDidLookup();
   return async (input, init) => {
     const rawUrl =
       typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -44,27 +93,7 @@ function createSafeDidFetch(): typeof fetch {
           method: init?.method ?? "GET",
           headers,
           timeout: pinnedFetchTimeoutMs,
-          lookup(hostname, options, callback) {
-            dnsLookup(hostname, { ...options, all: true }, (error, addresses) => {
-              if (error) {
-                callback(error, "", 4);
-                return;
-              }
-              const list = Array.isArray(addresses) ? addresses : [];
-              if (list.length === 0) {
-                callback(new Error(`No DNS records found for ${hostname}`), "", 4);
-                return;
-              }
-              for (const entry of list) {
-                if (isDisallowedExternalHost(entry.address)) {
-                  callback(new Error(`Blocked non-public address for ${hostname}`), "", 4);
-                  return;
-                }
-              }
-              const chosen = list[0]!;
-              callback(null, chosen.address, chosen.family);
-            });
-          },
+          lookup: safeLookup as NonNullable<Parameters<typeof httpsRequest>[1]>["lookup"],
         },
         (res) => {
           const status = res.statusCode ?? 502;

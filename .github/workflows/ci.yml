@@ -11,22 +11,37 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - name: Register unici job
+        if: vars.UNICI_SERVER_URL != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: ./
         with:
-          node-version: 24
+          server: ${{ vars.UNICI_SERVER_URL }}
+          mode: job
+          job-name: check
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm run build:action
+      - run: pnpm run build:action && git diff --exit-code action/dist && test -z "$(git ls-files --others --exclude-standard action/dist)"
       - run: pnpm run check
       - run: pnpm run build
+      - name: Record unici job status
+        if: always() && vars.UNICI_SERVER_URL != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: ./status
+        with:
+          status: ${{ job.status }}
 
   lint-infra:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v31
       - run: |
           nix run nixpkgs#actionlint

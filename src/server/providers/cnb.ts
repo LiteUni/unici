@@ -59,18 +59,24 @@ export function buildCnbInlineYaml(
   const event = `${eventPrefix}_${tier.suffix}`;
   const workerEnv = buildWorkerEnv(request);
   const command = config.workerCommand ?? "unici run-attempt";
+  // Keep UNICI_CLAIM_TOKEN in the request-level env field rather than inline YAML
+  const runnerLines = [
+    "      runner:",
+    `        cpus: ${tier.cpus}`,
+    ...(request.system === "aarch64-linux"
+      ? ["        tags:", '          - "cnb:arch:arm64:v8"']
+      : []),
+  ];
   const yaml = [
     "$:",
     `  ${JSON.stringify(event)}:`,
     `    - name: ${JSON.stringify(`unici-${request.attemptId}`)}`,
-    "      runner:",
-    `        cpus: ${tier.cpus}`,
+    ...runnerLines,
     "      docker:",
     `        image: ${JSON.stringify(config.image ?? "nixos/nix:latest")}`,
     "      env:",
     `        UNICI_SERVER_URL: ${JSON.stringify(workerEnv.UNICI_SERVER_URL)}`,
     `        UNICI_ATTEMPT_ID: ${JSON.stringify(workerEnv.UNICI_ATTEMPT_ID)}`,
-    `        UNICI_CLAIM_TOKEN: ${JSON.stringify(workerEnv.UNICI_CLAIM_TOKEN)}`,
     "      stages:",
     "        - name: run-attempt",
     `          script: ${JSON.stringify(command)}`,

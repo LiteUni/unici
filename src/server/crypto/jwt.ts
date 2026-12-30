@@ -8,12 +8,16 @@ import {
   encodeJsonBase64Url,
   encodeUtf8,
 } from "../../shared/encoding.ts";
+import { readBoundedBytes } from "../http/body.ts";
 
 const defaultJwksCacheTtlMs = 300_000;
 const defaultMinJwksRefreshIntervalMs = 60_000;
 const defaultUnknownKidCacheTtlMs = 60_000;
+const defaultJwksFetchTimeoutMs = 5_000;
+const maxJwksBytes = 256 * 1024;
 const maxUnknownKidEntriesPerUrl = 512;
 const defaultClockSkewSec = 60;
+const textDecoder = new TextDecoder();
 const p256MulticodecPrefix = new Uint8Array([0x80, 0x24]);
 const pkcs8RsaHeaderPrefix = new Uint8Array([
   0x02, 0x01, 0x00, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
@@ -93,7 +97,7 @@ function wrapAsn1(tag: number, content: Uint8Array): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-function pkcs1ToPkcs8(pkcs1Bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+export function pkcs1ToPkcs8(pkcs1Bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   const wrappedKey = wrapAsn1(0x04, pkcs1Bytes);
   const body = new Uint8Array(pkcs8RsaHeaderPrefix.byteLength + wrappedKey.byteLength);
   body.set(pkcs8RsaHeaderPrefix, 0);
@@ -245,11 +249,25 @@ async function fetchJwksEntry(
     return existing;
   }
   const fetchPromise = (async (): Promise<CachedJwks> => {
-    const response = await fetchImpl(jwksUrl, { headers: { accept: "application/json" } });
+    const response = await fetchImpl(jwksUrl, {
+      headers: { accept: "application/json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(defaultJwksFetchTimeoutMs),
+    });
     if (!response.ok) {
       throw new Error(`Failed to fetch JWKS from ${jwksUrl}: HTTP ${response.status}`);
     }
-    const parsed = v.parse(jwksResponseSchema, await response.json());
+    const bytesResult = await readBoundedBytes(response, maxJwksBytes, "JWKS");
+    if (!bytesResult.ok) {
+      throw new Error(`Failed to fetch JWKS from ${jwksUrl}: ${bytesResult.error}`);
+    }
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(textDecoder.decode(bytesResult.value));
+    } catch {
+      throw new Error(`Failed to parse JWKS from ${jwksUrl}`);
+    }
+    const parsed = v.parse(jwksResponseSchema, rawJson);
     const keys = parsed.keys as JsonWebKey[];
     const fetchedAtMs = Date.now();
     const presentKids = new Set(
@@ -339,17 +357,30 @@ export async function verifyRs256Jwt(params: {
   const minRefreshIntervalMs = params.minRefreshIntervalMs ?? defaultMinJwksRefreshIntervalMs;
   const unknownKidCacheTtlMs = params.unknownKidCacheTtlMs ?? defaultUnknownKidCacheTtlMs;
   let entry = await fetchJwksEntry(params.jwksUrl, fetchImpl, cacheTtlMs, false);
-  const selectKey = (candidates: JsonWebKey[]): JsonWebKey | undefined => {
-    const rsaKeys = candidates.filter((candidate) => candidate.kty === "RSA");
+  const selectCandidates = (candidates: JsonWebKey[]): JsonWebKey[] => {
+    const rsaKeys = candidates.filter((candidate) => {
+      if (candidate.kty !== "RSA") {
+        return false;
+      }
+      const typed = candidate as JsonWebKey & { use?: string; alg?: string };
+      if (typed.use !== undefined && typed.use !== "sig") {
+        return false;
+      }
+      if (typed.alg !== undefined && typed.alg !== "RS256") {
+        return false;
+      }
+      return true;
+    });
     if (parsed.header.kid !== undefined) {
-      return rsaKeys.find(
+      const matched = rsaKeys.find(
         (candidate) => (candidate as JsonWebKey & { kid?: string }).kid === parsed.header.kid,
       );
+      return matched ? [matched] : [];
     }
-    return rsaKeys[0];
+    return rsaKeys;
   };
-  let jwk = selectKey(entry.keys);
-  if (!jwk && parsed.header.kid !== undefined) {
+  let matchingKeys = selectCandidates(entry.keys);
+  if (matchingKeys.length === 0 && parsed.header.kid !== undefined) {
     const kid = parsed.header.kid;
     const nowMs = Date.now();
     const negativeExpiresAt = entry.unknownKids.get(kid);
@@ -362,22 +393,30 @@ export async function verifyRs256Jwt(params: {
     }
     // Rate-limit rotation refetches so arbitrary unknown kids cannot amplify outbound JWKS requests
     entry = await fetchJwksEntry(params.jwksUrl, fetchImpl, cacheTtlMs, true);
-    jwk = selectKey(entry.keys);
-    if (!jwk) {
+    matchingKeys = selectCandidates(entry.keys);
+    if (matchingKeys.length === 0) {
       recordUnknownKid(entry, kid, Date.now(), unknownKidCacheTtlMs);
     }
   }
-  if (!jwk) {
+  if (matchingKeys.length === 0) {
     throw new Error(`No matching RS256 JWK found for kid=${parsed.header.kid ?? "<none>"}`);
   }
-  return verifyRs256JwtWithJwk({
-    token: params.token,
-    jwk,
-    expectedIssuer: params.expectedIssuer,
-    expectedAudience: params.expectedAudience,
-    nowSec: params.nowSec,
-    clockSkewSec: params.clockSkewSec,
-  });
+  let lastError: unknown;
+  for (const jwk of matchingKeys) {
+    try {
+      return await verifyRs256JwtWithJwk({
+        token: params.token,
+        jwk,
+        expectedIssuer: params.expectedIssuer,
+        expectedAudience: params.expectedAudience,
+        nowSec: params.nowSec,
+        clockSkewSec: params.clockSkewSec,
+      });
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Invalid RS256 JWT signature");
 }
 
 export async function generateEs256KeyPair(): Promise<{

@@ -10,10 +10,13 @@ import { createNodeSqliteDatabase, runMigrations } from "../../../../src/server/
 import {
   appendLogChunk,
   createAttempt,
+  findOrCreateEvaluation,
   listAttemptsForBuild,
   listBuildsForEvaluation,
   listEvalBindings,
   upsertBuildPlan,
+  upsertJobset,
+  upsertProject,
 } from "../../../../src/server/db/repository.ts";
 import {
   clearDidCache,
@@ -816,6 +819,35 @@ describe("spindle XRPC routes", () => {
         },
       );
       expect(filterRes.status).toBe(400);
+
+      // Authenticated queryPipelines evaluates the (limit + 1)-th row instead of skipping it across private rows
+      const otherPrivate = await upsertProject(h.db, {
+        slug: "did:plc:someoneelse/secret",
+        displayName: "secret",
+        forge: "tangled",
+        repoUrl: "https://knot.example.com/did:plc:someoneelse/secret",
+        visibility: "private",
+      });
+      const otherJobset = await upsertJobset(h.db, { projectId: otherPrivate.id, name: "default" });
+      await findOrCreateEvaluation(h.db, {
+        projectId: otherPrivate.id,
+        jobsetId: otherJobset.id,
+        commitSha: "secret-sha-1",
+      });
+      await h.db.run("UPDATE evaluations SET created_at = ? WHERE project_id = ?", [
+        Date.now() + 10_000,
+        otherPrivate.id,
+      ]);
+      const scanRes = await h.app.request("/xrpc/org.tangled.ci.queryPipelines?limit=1", {
+        headers: await h.authHeader(
+          h.ownerKeys.privateKey,
+          ownerDid,
+          "org.tangled.ci.queryPipelines",
+        ),
+      });
+      expect(scanRes.status).toBe(200);
+      const scanData = (await scanRes.json()) as { pipelines: Array<{ id: string }> };
+      expect(scanData.pipelines.map((entry) => entry.id)).toEqual([pipelineId]);
     } finally {
       h.db.close();
     }

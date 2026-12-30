@@ -14,12 +14,15 @@ import {
   listAttemptsForBuild,
   listBuildsForEvaluation,
   listEvalBindings,
+  releaseFailedBuildClaim,
   upsertBuildPlan,
   upsertGithubCheckRunId,
 } from "./db/repository.ts";
 import type { LogStreamHub, LogStreamUpgradeHandler } from "./do/log-stream.ts";
 import {
   createGitHubAppTokenProvider,
+  fetchGitHubRepoFileText,
+  fetchWorkflowRunTriggerContext,
   projectEvaluationChecks,
   type GitHubAppTokenProvider,
 } from "./facades/github-checks.ts";
@@ -69,6 +72,8 @@ export interface AppDeps {
   fetchAnnotations?: GithubWebhookDeps["fetchAnnotations"];
   resolveTriggerContext?: GithubWebhookDeps["resolveTriggerContext"];
   loadFlakeLock?: HydraRouteDeps["loadFlakeLock"];
+  flakeLockCache?: Map<string, string | null>;
+  fallbackPolicyCache?: Map<string, string | null>;
   instanceName?: string;
   cssPath?: string;
   loadStylesheet?: () => Promise<string | null> | string | null;
@@ -120,6 +125,7 @@ export function createCachesFromConfig(
           baseUrl: entry.url,
           mainCache: entry.mainCache,
           prStagingCache: entry.prStagingCache ?? null,
+          allowPrStagingWrite: entry.allowPrStagingWrite,
           publicKey: entry.publicKey ?? null,
           priority: entry.priority,
           jwtAlg,
@@ -218,6 +224,7 @@ export function createApp(deps: AppDeps): Hono {
   const projectChecksIfConfigured = async (params: {
     evaluation: Evaluation;
     builds: Build[];
+    changedBuildIds?: readonly string[];
   }): Promise<void> => {
     if (!githubAppTokens || params.builds.length === 0) {
       return;
@@ -252,6 +259,7 @@ export function createApp(deps: AppDeps): Hono {
         publicBaseUrl: deps.config.publicBaseUrl,
         token,
         existingCheckRunIds,
+        changedBuildIds: params.changedBuildIds,
         onCheckRunUpserted: (externalId, checkRunId) =>
           upsertGithubCheckRunId(deps.db, {
             evaluationId: params.evaluation.id,
@@ -274,26 +282,52 @@ export function createApp(deps: AppDeps): Hono {
     if (!deps.config.claimSecret || providers.length === 0) {
       return;
     }
+    let dispatchedAny = false;
     for (const build of params.builds) {
       if (build.status !== "queued") {
         continue;
       }
-      await dispatchFallback({
-        db: deps.db,
-        providers,
-        claimSecret: deps.config.claimSecret,
-        serverUrl: deps.config.publicBaseUrl,
-        buildId: build.id,
-        evaluationId: params.evaluation.id,
-        projectId: build.projectId,
-        projectSlug: params.projectSlug,
-        attrPath: build.attrPath,
-        system: build.system,
-        drvPath: build.drvPath,
-        gitRef: params.evaluation.gitRef,
-        commitSha: params.evaluation.commitSha,
-        trustTier: build.trustTier,
-      });
+      // Atomically claim queued -> running so concurrent approvals cannot double-dispatch
+      const claim = await deps.db.run(
+        "UPDATE builds SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'",
+        [Date.now(), build.id],
+      );
+      if (claim.changes === 0) {
+        continue;
+      }
+      let result;
+      try {
+        result = await dispatchFallback({
+          db: deps.db,
+          providers,
+          claimSecret: deps.config.claimSecret,
+          serverUrl: deps.config.publicBaseUrl,
+          buildId: build.id,
+          evaluationId: params.evaluation.id,
+          projectId: build.projectId,
+          projectSlug: params.projectSlug,
+          attrPath: build.attrPath,
+          system: build.system,
+          drvPath: build.drvPath,
+          gitRef: params.evaluation.gitRef,
+          commitSha: params.evaluation.commitSha,
+          trustTier: build.trustTier,
+        });
+      } catch (error) {
+        await releaseFailedBuildClaim(deps.db, build.id);
+        throw error;
+      }
+      if (!result.dispatched) {
+        await releaseFailedBuildClaim(deps.db, build.id);
+        continue;
+      }
+      dispatchedAny = true;
+    }
+    if (dispatchedAny) {
+      await deps.db.run(
+        "UPDATE evaluations SET status = CASE WHEN status = 'pending' THEN 'running' ELSE status END WHERE id = ?",
+        [params.evaluation.id],
+      );
     }
   };
 
@@ -382,6 +416,105 @@ export function createApp(deps: AppDeps): Hono {
     }),
   );
 
+  const maxRepoFileCacheEntries = 256;
+  const setBoundedCacheEntry = (
+    cache: Map<string, string | null>,
+    key: string,
+    value: string | null,
+  ) => {
+    if (cache.size >= maxRepoFileCacheEntries) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        cache.delete(oldestKey);
+      }
+    }
+    cache.set(key, value);
+  };
+  const fallbackPolicyCache = deps.fallbackPolicyCache ?? new Map<string, string | null>();
+  const defaultLoadFallbackPolicy: GithubWebhookDeps["loadFallbackPolicy"] = githubAppTokens
+    ? async ({ repoFullName, commitSha, installationId }) => {
+        const cacheKey = `${repoFullName.toLowerCase()}@${commitSha}`;
+        if (fallbackPolicyCache.has(cacheKey)) {
+          return fallbackPolicyCache.get(cacheKey) ?? null;
+        }
+        const resolvedInstallationId =
+          installationId ?? deps.githubInstallationId ?? deps.config.githubApp?.installationId;
+        if (!resolvedInstallationId) {
+          return null;
+        }
+        const token = await githubAppTokens.getInstallationToken(resolvedInstallationId);
+        const content = await fetchGitHubRepoFileText({
+          repoFullName,
+          filePath: ".unici.toml",
+          ref: commitSha,
+          token,
+          fetchImpl: deps.fetchImpl,
+        });
+        setBoundedCacheEntry(fallbackPolicyCache, cacheKey, content);
+        return content;
+      }
+    : undefined;
+
+  const defaultResolveTriggerContext: GithubWebhookDeps["resolveTriggerContext"] = githubAppTokens
+    ? async ({ repoFullName, workflowRunId, installationId }) => {
+        const resolvedInstallationId =
+          installationId ?? deps.githubInstallationId ?? deps.config.githubApp?.installationId;
+        if (!resolvedInstallationId) {
+          return { trigger: null, prNumber: null, isForkPr: true };
+        }
+        const token = await githubAppTokens.getInstallationToken(resolvedInstallationId);
+        return fetchWorkflowRunTriggerContext({
+          repoFullName,
+          workflowRunId,
+          token,
+          fetchImpl: deps.fetchImpl,
+        });
+      }
+    : undefined;
+
+  const flakeLockCache = deps.flakeLockCache ?? new Map<string, string | null>();
+  const defaultLoadFlakeLock: HydraRouteDeps["loadFlakeLock"] = githubAppTokens
+    ? async (evaluation) => {
+        try {
+          const bindings = await listEvalBindings(deps.db, evaluation.id);
+          const githubBinding = bindings.find(
+            (binding) => binding.platform === "github" && binding.repoFullName !== null,
+          );
+          if (
+            !githubBinding ||
+            githubBinding.platform !== "github" ||
+            !githubBinding.repoFullName
+          ) {
+            return null;
+          }
+          const cacheKey = `${githubBinding.repoFullName.toLowerCase()}@${evaluation.commitSha}`;
+          if (flakeLockCache.has(cacheKey)) {
+            return flakeLockCache.get(cacheKey) ?? null;
+          }
+          const installationId =
+            deps.githubInstallationId ??
+            deps.config.githubApp?.installationId ??
+            githubBinding.installationId;
+          if (!installationId) {
+            return null;
+          }
+          const token = await githubAppTokens.getInstallationToken(installationId);
+          const content = await fetchGitHubRepoFileText({
+            repoFullName: githubBinding.repoFullName,
+            filePath: "flake.lock",
+            ref: evaluation.commitSha,
+            token,
+            fetchImpl: deps.fetchImpl,
+          });
+          setBoundedCacheEntry(flakeLockCache, cacheKey, content);
+          return content;
+        } catch (error) {
+          reportError(error);
+          return null;
+        }
+      }
+    : undefined;
+
   app.route(
     "/",
     createGithubWebhookRoutes({
@@ -390,9 +523,9 @@ export function createApp(deps: AppDeps): Hono {
       providers,
       githubAppTokens,
       fetchImpl: deps.fetchImpl,
-      loadFallbackPolicy: deps.loadFallbackPolicy,
+      loadFallbackPolicy: deps.loadFallbackPolicy ?? defaultLoadFallbackPolicy,
       fetchAnnotations: deps.fetchAnnotations,
-      resolveTriggerContext: deps.resolveTriggerContext,
+      resolveTriggerContext: deps.resolveTriggerContext ?? defaultResolveTriggerContext,
       onEvaluationUpdated: projectChecksIfConfigured,
     }),
   );
@@ -421,7 +554,7 @@ export function createApp(deps: AppDeps): Hono {
       resolveDidKeys: deps.resolveDidKeys,
       fetchImpl: deps.fetchImpl,
       identity: deps.spindleIdentity,
-      adminDids: deps.spindleAdminDids,
+      adminDids: deps.spindleAdminDids ?? deps.config.spindle.adminDids,
       getRepo: deps.getSpindleRepo,
       onCatchupSync: onSpindleCatchupSync,
       onCatchupError: reportError,
@@ -477,19 +610,32 @@ export function createApp(deps: AppDeps): Hono {
         }
         return retried;
       },
-      onCancel: async ({ cancelledBuildIds }) => {
-        for (const buildId of cancelledBuildIds) {
-          const attempts = await listAttemptsForBuild(deps.db, buildId);
-          const latestAttempt = attempts[attempts.length - 1];
-          if (!latestAttempt?.providerId || !latestAttempt.externalRunId) {
-            continue;
-          }
-          const provider = providersById.get(latestAttempt.providerId);
+      onCancel: async ({ cancelledBuildIds, activeAttempts }) => {
+        const targets =
+          activeAttempts ??
+          (
+            await Promise.all(
+              cancelledBuildIds.map(async (buildId) => {
+                const attempts = await listAttemptsForBuild(deps.db, buildId);
+                const latestAttempt = attempts[attempts.length - 1];
+                if (!latestAttempt?.providerId || !latestAttempt.externalRunId) {
+                  return null;
+                }
+                return {
+                  buildId,
+                  providerId: latestAttempt.providerId,
+                  externalRunId: latestAttempt.externalRunId,
+                };
+              }),
+            )
+          ).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+        for (const target of targets) {
+          const provider = providersById.get(target.providerId);
           if (!provider) {
             continue;
           }
           try {
-            await provider.cancel(latestAttempt.externalRunId);
+            await provider.cancel(target.externalRunId);
           } catch (error) {
             reportError(error);
           }
@@ -505,7 +651,7 @@ export function createApp(deps: AppDeps): Hono {
       cssPath,
       instanceName: deps.instanceName,
       logChunkLimit: deps.logChunkLimit,
-      loadFlakeLock: deps.loadFlakeLock,
+      loadFlakeLock: deps.loadFlakeLock ?? defaultLoadFlakeLock,
     }),
   );
 

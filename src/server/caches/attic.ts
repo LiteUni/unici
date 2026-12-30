@@ -4,6 +4,7 @@ import {
   encodeJsonBase64Url,
   encodeUtf8,
 } from "../../shared/encoding.ts";
+import { pkcs1ToPkcs8 } from "../crypto/jwt.ts";
 import { assertSafePathSegment, normalizeExternalApiBaseUrl } from "../http/url.ts";
 import type { BinaryCache, CacheResolveContext, CacheWriteCredentials } from "./binary-cache.ts";
 
@@ -30,10 +31,13 @@ function parsePemPkcs8(pem: string): Uint8Array<ArrayBuffer> {
     .filter((line) => line.length > 0);
   const header = lines[0];
   const footer = lines[lines.length - 1];
-  if (header !== "-----BEGIN PRIVATE KEY-----" || footer !== "-----END PRIVATE KEY-----") {
-    throw new Error("Attic RS256 signing key must be PKCS#8 PEM");
+  if (header === "-----BEGIN PRIVATE KEY-----" && footer === "-----END PRIVATE KEY-----") {
+    return decodeBase64(lines.slice(1, -1).join(""));
   }
-  return decodeBase64(lines.slice(1, -1).join(""));
+  if (header === "-----BEGIN RSA PRIVATE KEY-----" && footer === "-----END RSA PRIVATE KEY-----") {
+    return pkcs1ToPkcs8(decodeBase64(lines.slice(1, -1).join("")));
+  }
+  throw new Error("Attic RS256 signing key must be PKCS#8 or PKCS#1 RSA PEM");
 }
 
 async function signAtticJwt(params: {

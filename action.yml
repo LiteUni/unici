@@ -4,8 +4,15 @@ inputs:
   server:
     description: Base URL of the unici server (for example https://ci.example.com)
     required: true
+  mode:
+    description: Execution mode (auto, nix, or job). auto uses nix when targets-file or flake.nix is present, otherwise job.
+    required: false
+    default: auto
+  job-name:
+    description: 'Logical job name used in job mode (defaults to GITHUB_JOB or "default"; pass a unique value for each matrix leg because matrix jobs share GITHUB_JOB)'
+    required: false
   targets-file:
-    description: Optional path to a pre-evaluated nix-eval-jobs JSON/JSONL or build-plan JSON file
+    description: Optional path to a pre-evaluated nix-eval-jobs JSON/JSONL, nix-actions target JSON, or build-plan JSON file
     required: false
   attr-roots:
     description: Optional comma- or newline-separated flake attribute roots to evaluate with nix-eval-jobs
@@ -14,22 +21,26 @@ inputs:
     description: Optional comma- or newline-separated Nix substituter URLs for evaluation and reporting
     required: false
   build-log-file:
-    description: Optional path to a Nix build log file (@nix internal-json or plain text) to upload on completion
+    description: Optional path to a build log file (@nix internal-json or plain text) to upload on completion
     required: false
   oidc-audience:
     description: Optional audience for the GitHub Actions OIDC JWT (defaults to server)
     required: false
   flake-ref:
-    description: Optional flake reference to evaluate when targets-file is omitted (defaults to .)
+    description: Optional flake reference to evaluate when targets-file is omitted in nix mode (defaults to .)
     required: false
   job-status:
-    description: Optional final job status override for the post step (succeeded, failed, or cancelled)
+    description: "Deprecated override for post status (succeeded, failed, or cancelled); prefer LiteUni/unici/status with if: always() because inputs on main are evaluated before later steps run"
     required: false
 outputs:
   evaluation-id:
     description: Evaluation identifier returned by unici
+  build-id:
+    description: Synthetic build identifier returned in job mode (empty in nix mode)
+  resolved-mode:
+    description: Resolved execution mode (nix or job)
   state-file:
-    description: Path to the persisted state file shared between main and post steps
+    description: Path to the persisted state file shared between main, status, and post steps
 runs:
   using: node24
   main: action/dist/main.mjs

@@ -223,4 +223,83 @@ describe("scheduler router", () => {
     });
     expect(nextSelection.eligibleProviders.map((p) => p.id)).toEqual(["backup"]);
   });
+
+  it("caps dispatch attempts and skips previously failed providers when another is eligible", async () => {
+    const { db, project, evaluation, build } = await setupDb();
+    const called: string[] = [];
+    const failing = (id: string, priority: number) =>
+      makeProvider({
+        id,
+        capabilities: {
+          systems: ["x86_64-linux"],
+          maxMemoryMb: 16_384,
+          maxDiskGb: 80,
+          maxTimeoutSec: 3600,
+          priority,
+        },
+        async dispatch() {
+          called.push(id);
+          throw new ProviderError({ providerId: id, message: "boom", retryable: false });
+        },
+      });
+    const capResult = await dispatchFallback({
+      db,
+      providers: [failing("p1", 1), failing("p2", 2), failing("p3", 3), failing("p4", 4)],
+      claimSecret: "super-secret",
+      serverUrl: "https://ci.example.com",
+      buildId: build.id,
+      evaluationId: evaluation.id,
+      projectId: project.id,
+      projectSlug: project.slug,
+      attrPath: build.attrPath,
+      system: build.system,
+      drvPath: build.drvPath,
+      trustTier: "trusted_only",
+      maxDispatchAttempts: 2,
+    });
+    expect(capResult.dispatched).toBe(false);
+    expect(called).toEqual(["p1", "p2"]);
+
+    const healthyBackup = makeProvider({
+      id: "backup-healthy",
+      capabilities: {
+        systems: ["x86_64-linux"],
+        maxMemoryMb: 16_384,
+        maxDiskGb: 80,
+        maxTimeoutSec: 3600,
+        priority: 50,
+      },
+    });
+    const preferFresh = await dispatchFallback({
+      db,
+      providers: [
+        makeProvider({
+          id: "already-failed",
+          capabilities: {
+            systems: ["x86_64-linux"],
+            maxMemoryMb: 16_384,
+            maxDiskGb: 80,
+            maxTimeoutSec: 3600,
+            priority: 1,
+          },
+        }),
+        healthyBackup,
+      ],
+      claimSecret: "super-secret",
+      serverUrl: "https://ci.example.com",
+      buildId: build.id,
+      evaluationId: evaluation.id,
+      projectId: project.id,
+      projectSlug: project.slug,
+      attrPath: build.attrPath,
+      system: build.system,
+      drvPath: build.drvPath,
+      trustTier: "trusted_only",
+      failedProviderIds: ["already-failed"],
+    });
+    expect(preferFresh.dispatched).toBe(true);
+    if (preferFresh.dispatched) {
+      expect(preferFresh.providerId).toBe("backup-healthy");
+    }
+  });
 });

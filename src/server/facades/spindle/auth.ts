@@ -10,6 +10,7 @@ const defaultDidCacheTtlMs = 300_000;
 const defaultDidFetchTimeoutMs = 5_000;
 const maxDidDocumentBytes = 256 * 1024;
 const maxDidCacheEntries = 512;
+const maxReplayCacheEntries = 4096;
 const base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const p256FieldPrime = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
 const p256CurveB = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn;
@@ -38,9 +39,33 @@ interface CachedDidKeys {
 }
 
 const didKeyCache = new Map<string, CachedDidKeys>();
+const seenServiceAuthJtis = new Map<string, number>();
 
 export function clearDidCache(): void {
   didKeyCache.clear();
+  seenServiceAuthJtis.clear();
+}
+
+function recordServiceAuthJti(key: string, expiresAtSec: number, nowSec: number): boolean {
+  const existingExp = seenServiceAuthJtis.get(key);
+  if (existingExp !== undefined && existingExp > nowSec) {
+    return false;
+  }
+  if (seenServiceAuthJtis.size >= maxReplayCacheEntries) {
+    for (const [entryKey, entryExp] of seenServiceAuthJtis) {
+      if (entryExp <= nowSec) {
+        seenServiceAuthJtis.delete(entryKey);
+      }
+    }
+    if (seenServiceAuthJtis.size >= maxReplayCacheEntries) {
+      const oldestKey = seenServiceAuthJtis.keys().next().value;
+      if (oldestKey !== undefined) {
+        seenServiceAuthJtis.delete(oldestKey);
+      }
+    }
+  }
+  seenServiceAuthJtis.set(key, expiresAtSec);
+  return true;
 }
 
 function decodeBase58Btc(input: string): Uint8Array<ArrayBuffer> {
@@ -333,9 +358,16 @@ export function createDidResolver(options: {
       throw new Error(`No ES256 #atproto verification key found for ${did}`);
     }
     if (didKeyCache.size >= maxDidCacheEntries) {
-      const oldestKey = didKeyCache.keys().next().value;
-      if (oldestKey !== undefined) {
-        didKeyCache.delete(oldestKey);
+      for (const [cachedDid, cachedEntry] of didKeyCache) {
+        if (cachedEntry.expiresAtMs <= nowMs) {
+          didKeyCache.delete(cachedDid);
+        }
+      }
+      if (didKeyCache.size >= maxDidCacheEntries) {
+        const oldestKey = didKeyCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          didKeyCache.delete(oldestKey);
+        }
       }
     }
     didKeyCache.set(did, { keys, expiresAtMs: nowMs + cacheTtlMs });
@@ -423,6 +455,23 @@ export async function verifySpindleServiceAuth(params: {
         nowSec: params.nowSec,
         clockSkewSec: params.clockSkewSec,
       });
+      if (typeof claims.jti === "string" && claims.jti.length > 0 && claims.exp !== undefined) {
+        const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+        const clockSkewSec = params.clockSkewSec ?? 60;
+        const fresh = recordServiceAuthJti(
+          `${issuer}:${claims.jti}`,
+          claims.exp + clockSkewSec,
+          nowSec,
+        );
+        if (!fresh) {
+          return {
+            ok: false,
+            status: 401,
+            error: "ReplayedToken",
+            message: "Service auth JWT jti has already been used",
+          };
+        }
+      }
       return { ok: true, did: issuer, claims };
     } catch (error) {
       lastError = error;

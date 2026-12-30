@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -7,15 +7,19 @@ import * as v from "valibot";
 import { normalizeHttpUrl, postJsonWithRetry } from "../src/cli/client/reporter.ts";
 import { parseNixEvalJobsOutput, type IngestPlanBuild } from "../src/shared/nix-eval.ts";
 import {
+  actionModeSchema,
   appendGithubKeyValues,
   fetchGitHubOidcToken,
   getActionInput,
   inferJobsetName,
   inferPrNumber,
+  inferRunnerSystem,
   inferTrustTier,
   splitListInput,
   writeActionState,
+  type ActionMode,
   type ActionState,
+  type ResolvedActionMode,
 } from "./common.ts";
 
 export interface ExecCaptureResult {
@@ -34,6 +38,7 @@ export interface ActionMainDeps {
   fetchImpl?: typeof fetch;
   exec?: ExecCaptureFn;
   readFileText?: (path: string) => Promise<string>;
+  fileExists?: (path: string) => Promise<boolean>;
   writeState?: (path: string, state: ActionState) => Promise<void>;
   appendEnv?: (filePath: string, entries: Readonly<Record<string, string>>) => Promise<void>;
   appendOutput?: (filePath: string, entries: Readonly<Record<string, string>>) => Promise<void>;
@@ -45,13 +50,53 @@ export interface ActionMainDeps {
 const ingestPlanResponseSchema = v.looseObject({
   evaluationId: v.pipe(v.string(), v.minLength(1)),
   attemptId: v.optional(v.string()),
+  builds: v.optional(
+    v.array(
+      v.looseObject({
+        id: v.pipe(v.string(), v.minLength(1)),
+        drvPath: v.string(),
+      }),
+    ),
+  ),
 });
 
 export interface ActionMainResult {
   evaluationId: string;
   attemptId: string | undefined;
+  buildId: string | undefined;
+  resolvedMode: ResolvedActionMode;
   stateFile: string;
   buildCount: number;
+}
+
+async function defaultFileExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveActionMode(params: {
+  mode: ActionMode;
+  targetsFile: string | undefined;
+  flakeRef: string;
+  fileExists: (path: string) => Promise<boolean>;
+}): Promise<ResolvedActionMode> {
+  if (params.mode === "nix" || params.mode === "job") {
+    return params.mode;
+  }
+  if (params.targetsFile) {
+    return "nix";
+  }
+  if (
+    !params.flakeRef.includes(":") &&
+    (await params.fileExists(join(params.flakeRef, "flake.nix")))
+  ) {
+    return "nix";
+  }
+  return "job";
 }
 
 const defaultExecCapture: ExecCaptureFn = async (command, args) => {
@@ -127,6 +172,7 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
   const fetchImpl = deps.fetchImpl ?? fetch;
   const exec = deps.exec ?? defaultExecCapture;
   const readFileText = deps.readFileText ?? ((path) => readFile(path, "utf8"));
+  const fileExists = deps.fileExists ?? defaultFileExists;
   const writeState = deps.writeState ?? writeActionState;
   const appendEnv = deps.appendEnv ?? appendGithubKeyValues;
   const appendOutput = deps.appendOutput ?? appendGithubKeyValues;
@@ -139,11 +185,26 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
   }
   const serverUrl = normalizeHttpUrl(rawServer, "server input");
   const oidcAudience = getActionInput("oidc-audience", env) ?? serverUrl;
+  const rawMode = getActionInput("mode", env) ?? "auto";
+  const modeParsed = v.safeParse(actionModeSchema, rawMode);
+  if (!modeParsed.success) {
+    throw new Error(`Invalid input mode: "${rawMode}" (expected auto, nix, or job)`);
+  }
   const targetsFile = getActionInput("targets-file", env);
   const attrRoots = splitListInput(getActionInput("attr-roots", env));
   const cacheUrls = splitListInput(getActionInput("cache-urls", env));
   const buildLogFile = getActionInput("build-log-file", env);
   const flakeRef = getActionInput("flake-ref", env) ?? ".";
+  const resolvedMode = await resolveActionMode({
+    mode: modeParsed.output,
+    targetsFile,
+    flakeRef,
+    fileExists,
+  });
+  const jobName =
+    resolvedMode === "job"
+      ? (getActionInput("job-name", env) ?? env.GITHUB_JOB ?? "default")
+      : undefined;
 
   const projectSlug = env.GITHUB_REPOSITORY;
   const commitSha = env.GITHUB_SHA;
@@ -160,7 +221,23 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
   });
 
   let builds: IngestPlanBuild[];
-  if (targetsFile) {
+  let syntheticDrvPath: string | undefined;
+  if (resolvedMode === "job") {
+    const resolvedJobName = jobName ?? "default";
+    syntheticDrvPath = `job:gha:${env.GITHUB_RUN_ID ?? "local"}:${env.GITHUB_RUN_ATTEMPT ?? "1"}:${resolvedJobName}`;
+    builds = [
+      {
+        attrPath: resolvedJobName,
+        system: inferRunnerSystem(env),
+        drvPath: syntheticDrvPath,
+        nixName: resolvedJobName,
+        isCached: false,
+        priority: 100,
+        dependsOnDrvPaths: [],
+        outputs: [],
+      },
+    ];
+  } else if (targetsFile) {
     const rawTargets = await readFileText(targetsFile);
     const parsed = parseNixEvalJobsOutput(rawTargets);
     if (parsed.errors.length > 0) {
@@ -186,7 +263,7 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
       jobsetName,
       commitSha,
       gitRef: env.GITHUB_REF ?? null,
-      flakeRef,
+      flakeRef: resolvedMode === "job" ? null : flakeRef,
       trustTier,
       binding: {
         platform: "github",
@@ -204,6 +281,10 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
     throw new Error(`POST /api/v1/ingest/plan failed: HTTP ${planResponse.status}`);
   }
   const planPayload = v.parse(ingestPlanResponseSchema, await planResponse.json());
+  const buildId =
+    syntheticDrvPath !== undefined
+      ? planPayload.builds?.find((entry) => entry.drvPath === syntheticDrvPath)?.id
+      : undefined;
 
   const stateFile = join(env.RUNNER_TEMP ?? tmpdir(), `unici-state-${crypto.randomUUID()}.json`);
   const state: ActionState = {
@@ -211,6 +292,9 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
     oidcAudience,
     evaluationId: planPayload.evaluationId,
     attemptId: planPayload.attemptId,
+    buildId,
+    mode: resolvedMode,
+    jobName,
     projectSlug,
     jobsetName,
     commitSha,
@@ -223,9 +307,13 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
   const envEntries: Record<string, string> = {
     UNICI_STATE_FILE: stateFile,
     UNICI_EVAL_ID: planPayload.evaluationId,
+    UNICI_RESOLVED_MODE: resolvedMode,
   };
   if (planPayload.attemptId !== undefined) {
     envEntries.UNICI_ATTEMPT_ID = planPayload.attemptId;
+  }
+  if (buildId !== undefined) {
+    envEntries.UNICI_BUILD_ID = buildId;
   }
   if (env.GITHUB_ENV) {
     await appendEnv(env.GITHUB_ENV, envEntries);
@@ -233,14 +321,20 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
   if (env.GITHUB_OUTPUT) {
     await appendOutput(env.GITHUB_OUTPUT, {
       "evaluation-id": planPayload.evaluationId,
+      "build-id": buildId ?? "",
+      "resolved-mode": resolvedMode,
       "state-file": stateFile,
     });
   }
 
-  log(`unici registered evaluation ${planPayload.evaluationId} (${builds.length} build(s))`);
+  log(
+    `unici registered evaluation ${planPayload.evaluationId} in ${resolvedMode} mode (${builds.length} build(s))`,
+  );
   return {
     evaluationId: planPayload.evaluationId,
     attemptId: planPayload.attemptId,
+    buildId,
+    resolvedMode,
     stateFile,
     buildCount: builds.length,
   };

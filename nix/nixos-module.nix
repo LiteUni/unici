@@ -18,11 +18,20 @@ let
     UNICI_DB_KIND = "sqlite";
     UNICI_SQLITE_PATH = cfg.databasePath;
   }
+  // lib.optionalAttrs (cfg.allowedOwners != [ ]) {
+    UNICI_ALLOWED_OWNERS = lib.concatStringsSep "," cfg.allowedOwners;
+  }
   // lib.optionalAttrs (spindleCfg.hostname != null) {
     UNICI_SPINDLE_HOSTNAME = spindleCfg.hostname;
   }
+  // lib.optionalAttrs (spindleCfg.did != null) {
+    UNICI_SPINDLE_DID = spindleCfg.did;
+  }
   // lib.optionalAttrs (spindleCfg.allowedDids != [ ]) {
     UNICI_SPINDLE_ALLOWED_DIDS = lib.concatStringsSep "," spindleCfg.allowedDids;
+  }
+  // lib.optionalAttrs (spindleCfg.adminDids != [ ]) {
+    UNICI_SPINDLE_ADMIN_DIDS = lib.concatStringsSep "," spindleCfg.adminDids;
   }
   // lib.optionalAttrs (spindleCfg.jetstreamUrl != null) {
     UNICI_JETSTREAM_URL = spindleCfg.jetstreamUrl;
@@ -57,6 +66,12 @@ in
       description = "Public base URL used for OIDC audience validation and status links.";
     };
 
+    allowedOwners = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "GitHub repository owners allowed to auto-register projects via OIDC or webhooks.";
+    };
+
     databasePath = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = "/var/lib/unici/unici.db";
@@ -85,6 +100,13 @@ in
         description = "Hostname used to serve the did:web identity document.";
       };
 
+      did = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "did:web:ci.example.com";
+        description = "Optional explicit Spindle DID override (defaults to did:web:<hostname>).";
+      };
+
       admission = lib.mkOption {
         type = lib.types.enum [
           "open"
@@ -99,6 +121,12 @@ in
         type = lib.types.listOf lib.types.str;
         default = [ ];
         description = "DIDs permitted when admission is set to allowlist.";
+      };
+
+      adminDids = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "DIDs granted Spindle admin permissions across repositories.";
       };
 
       jetstreamUrl = lib.mkOption {

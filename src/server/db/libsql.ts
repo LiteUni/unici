@@ -1,4 +1,12 @@
-import { openHttp, parseLibsqlUrl, type InValue, type Row, type Value } from "@libsql/hrana-client";
+import {
+  BatchCond,
+  openHttp,
+  parseLibsqlUrl,
+  type InValue,
+  type Row,
+  type StmtResult,
+  type Value,
+} from "@libsql/hrana-client";
 import type { SqlDatabase, SqlParam, SqlRunResult, SqlStatement } from "./database.ts";
 
 export interface LibsqlDatabaseOptions {
@@ -122,12 +130,33 @@ export function createLibsqlDatabase(options: LibsqlDatabaseOptions): LibsqlData
       const stream = client.openStream();
       try {
         const batch = stream.batch();
-        // Queue all step promises before calling execute() because Hrana resolves them during execute()
-        const pending = statements.map((statement) =>
-          batch.step().run([statement.sql, (statement.params ?? []).map(toHranaValue)]),
-        );
+        // Queue all step promises before execute() and guard each step with BatchCond.ok so partial failures roll back atomically
+        const beginStep = batch.step();
+        const beginPromise = beginStep.run("BEGIN IMMEDIATE");
+        let prevStep = beginStep;
+        const pending: Array<Promise<StmtResult | undefined>> = [];
+        for (const statement of statements) {
+          const step = batch.step().condition(BatchCond.ok(prevStep));
+          pending.push(step.run([statement.sql, (statement.params ?? []).map(toHranaValue)]));
+          prevStep = step;
+        }
+        const commitStep = batch.step().condition(BatchCond.ok(prevStep));
+        const commitPromise = commitStep.run("COMMIT");
+        const rollbackStep = batch
+          .step()
+          .condition(
+            BatchCond.and(batch, [
+              BatchCond.ok(beginStep),
+              BatchCond.not(BatchCond.ok(commitStep)),
+            ]),
+          );
+        const rollbackPromise = rollbackStep.run("ROLLBACK");
+
         await batch.execute();
+        await rollbackPromise.catch(() => undefined);
+        await beginPromise;
         const settled = await Promise.all(pending);
+        await commitPromise;
         return settled.map((result) => ({
           changes: result?.affectedRowCount ?? 0,
           lastInsertRowid: result?.lastInsertRowid ?? null,

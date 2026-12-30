@@ -426,23 +426,19 @@ export async function loadDashboardData(db: SqlDatabase): Promise<{
     ),
   ]);
 
-  // One indexed LIMIT 1 seek per public project avoids scanning the entire evaluations table
-  const latestProjectEvalResults = await Promise.all(
-    projectRows.map((project) =>
-      db.first<EvaluationJoinedRow>(
-        `SELECT e.*, p.slug AS project_slug, j.name AS jobset_name
-         FROM evaluations e
-         JOIN projects p ON p.id = e.project_id
-         JOIN jobsets j ON j.id = e.jobset_id
-         WHERE e.project_id = ?
-         ORDER BY e.created_at DESC, e.run_seq DESC, e.id DESC
-         LIMIT 1`,
-        [project.id],
-      ),
-    ),
-  );
-  const latestProjectEvalRows = latestProjectEvalResults.filter(
-    (row): row is EvaluationJoinedRow => row !== null,
+  // Correlated LIMIT 1 subquery uses idx_evaluations_project_latest in one SQL request without scanning history
+  const latestProjectEvalRows = await db.all<EvaluationJoinedRow>(
+    `SELECT e.*, p.slug AS project_slug, j.name AS jobset_name
+     FROM projects p
+     JOIN evaluations e ON e.id = (
+       SELECT e2.id
+       FROM evaluations e2
+       WHERE e2.project_id = p.id
+       ORDER BY e2.created_at DESC, e2.run_seq DESC, e2.id DESC
+       LIMIT 1
+     )
+     JOIN jobsets j ON j.id = e.jobset_id
+     WHERE p.visibility = 'public'`,
   );
 
   const jobsetCounts = new Map(jobsetCountRows.map((row) => [row.project_id, row.count]));

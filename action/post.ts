@@ -11,7 +11,9 @@ import type { FailureKind } from "../src/shared/protocol.ts";
 import {
   fetchGitHubOidcToken,
   getActionInput,
+  normalizeJobStatus,
   readActionState,
+  type ActionJobStatus,
   type ActionState,
 } from "./common.ts";
 
@@ -32,21 +34,62 @@ export interface ActionPostResult {
   failureKind?: FailureKind | null;
 }
 
-function parseFinalStatus(
-  raw: string | undefined,
-  failureKind: FailureKind | null,
-): "succeeded" | "failed" | "cancelled" {
-  const normalized = raw?.trim().toLowerCase();
-  if (normalized === "success" || normalized === "succeeded") {
-    return "succeeded";
+const missingStatusMessage =
+  "Job status not reported (add LiteUni/unici/status with if: always() or set UNICI_JOB_STATUS)";
+
+const statusSeverity: Record<ActionJobStatus, number> = {
+  succeeded: 0,
+  cancelled: 1,
+  failed: 2,
+};
+
+function resolveFinalStatus(params: {
+  stateStatus: ActionJobStatus | undefined;
+  envStatus: string | undefined;
+  inputStatus: string | undefined;
+  failureKind: FailureKind | null;
+  log: (message: string) => void;
+}): { status: ActionJobStatus; missingStatus: boolean } {
+  const normalizedEnv = normalizeJobStatus(params.envStatus);
+  // Combine status sources by severity so an earlier "succeeded" cannot mask a later "failed" or "cancelled"
+  if (params.stateStatus !== undefined && normalizedEnv !== undefined) {
+    return {
+      status:
+        statusSeverity[normalizedEnv] > statusSeverity[params.stateStatus]
+          ? normalizedEnv
+          : params.stateStatus,
+      missingStatus: false,
+    };
   }
-  if (normalized === "failure" || normalized === "failed") {
-    return "failed";
+  if (params.stateStatus !== undefined) {
+    return { status: params.stateStatus, missingStatus: false };
   }
-  if (normalized === "cancelled" || normalized === "canceled") {
-    return "cancelled";
+  if (normalizedEnv !== undefined) {
+    return { status: normalizedEnv, missingStatus: false };
   }
-  return failureKind !== null ? "failed" : "succeeded";
+  if (params.inputStatus !== undefined) {
+    params.log(
+      "::warning::job-status input on main is evaluated before later steps run; prefer LiteUni/unici/status with if: always() or set UNICI_JOB_STATUS",
+    );
+    const normalizedInput = normalizeJobStatus(params.inputStatus);
+    if (normalizedInput !== undefined) {
+      return { status: normalizedInput, missingStatus: false };
+    }
+  }
+  if (params.failureKind !== null) {
+    return { status: "failed", missingStatus: false };
+  }
+  params.log(`::warning::${missingStatusMessage}`);
+  return { status: "failed", missingStatus: true };
+}
+
+function isFileNotFoundError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "ENOENT"
+  );
 }
 
 async function defaultOpenLogStream(path: string): Promise<AsyncIterable<Uint8Array> | null> {
@@ -74,9 +117,15 @@ export async function runActionPost(deps: ActionPostDeps = {}): Promise<ActionPo
   let state: ActionState;
   try {
     state = await readState(stateFile);
-  } catch {
-    log(`unici post: unable to read state file ${stateFile}, skipping completion report`);
-    return { skipped: true };
+  } catch (error) {
+    if (isFileNotFoundError(error)) {
+      log(`unici post: state file ${stateFile} not found, skipping completion report`);
+      return { skipped: true };
+    }
+    throw new Error(
+      `unici post: failed to parse state file ${stateFile}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
   }
 
   const oidcToken = await fetchGitHubOidcToken({
@@ -87,54 +136,85 @@ export async function runActionPost(deps: ActionPostDeps = {}): Promise<ActionPo
   });
 
   let tailText = "";
+  let deferredError: unknown = null;
   if (state.buildLogFile) {
-    const stream = deps.openLogStream
-      ? deps.openLogStream(state.buildLogFile)
-      : await defaultOpenLogStream(state.buildLogFile);
-    if (stream !== null) {
-      const reporter = new BatchLogReporter({
-        target: {
-          kind: "ingest",
-          serverUrl: state.serverUrl,
-          evaluationId: state.evaluationId,
-          token: oidcToken,
-          attemptId: state.attemptId,
-        },
-        maxChunkBytes: maxLogChunkBytes,
-        fetchImpl,
-        sleep: deps.sleep,
-        now,
-      });
-      const decoder = new TextDecoder();
-      try {
-        for await (const chunk of stream) {
-          const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
-          reporter.pushText(text, "stdout");
-          await reporter.flushIfReady();
+    try {
+      const stream = deps.openLogStream
+        ? deps.openLogStream(state.buildLogFile)
+        : await defaultOpenLogStream(state.buildLogFile);
+      if (stream !== null) {
+        const reporter = new BatchLogReporter({
+          target: {
+            kind: "ingest",
+            serverUrl: state.serverUrl,
+            evaluationId: state.evaluationId,
+            token: oidcToken,
+            buildId: state.buildId,
+            attemptId: state.attemptId,
+          },
+          maxChunkBytes: maxLogChunkBytes,
+          fetchImpl,
+          sleep: deps.sleep,
+          now,
+        });
+        const decoder = new TextDecoder();
+        try {
+          for await (const chunk of stream) {
+            const text =
+              typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+            reporter.pushText(text, "stdout");
+            await reporter.flushIfReady();
+          }
+          const trailing = decoder.decode();
+          if (trailing.length > 0) {
+            reporter.pushText(trailing, "stdout");
+          }
+        } finally {
+          await reporter.close();
         }
-        const trailing = decoder.decode();
-        if (trailing.length > 0) {
-          reporter.pushText(trailing, "stdout");
-        }
-      } finally {
-        await reporter.close();
+        tailText = reporter.getTailText();
       }
-      tailText = reporter.getTailText();
+    } catch (error) {
+      deferredError = error;
     }
   }
 
-  const rawStatus = getActionInput("job-status", env) ?? env.UNICI_JOB_STATUS;
   const failureKind = classifyNixFailure(tailText);
-  const status = parseFinalStatus(rawStatus, failureKind);
+  const { status, missingStatus } = resolveFinalStatus({
+    stateStatus: state.finalStatus,
+    envStatus: env.UNICI_JOB_STATUS,
+    inputStatus: getActionInput("job-status", env),
+    failureKind,
+    log,
+  });
   const evalError =
     status === "succeeded"
       ? null
-      : failureKind !== null
-        ? `Job ${status} (${failureKind})`
-        : `Job ${status}`;
+      : missingStatus
+        ? missingStatusMessage
+        : failureKind !== null
+          ? `Job ${status} (${failureKind})`
+          : `Job ${status}`;
 
-  if (status !== "succeeded" && failureKind !== null) {
-    const event: Record<string, unknown> = {
+  const isJobMode = state.mode === "job" && state.buildId !== undefined;
+  let event: Record<string, unknown> | null = null;
+  if (isJobMode) {
+    const buildStatus =
+      status === "succeeded" ? "succeeded" : status === "cancelled" ? "cancelled" : "failed_build";
+    event = {
+      buildId: state.buildId,
+      status: buildStatus,
+      stream: "system",
+      timestamp: now(),
+    };
+    if (status !== "succeeded") {
+      event.failureMessage = evalError;
+      if (failureKind !== null) {
+        event.failureKind = failureKind;
+      }
+    }
+  } else if (status !== "succeeded" && failureKind !== null) {
+    event = {
       stream: "system",
       failureKind,
       failureMessage: evalError,
@@ -143,18 +223,27 @@ export async function runActionPost(deps: ActionPostDeps = {}): Promise<ActionPo
     if (state.attemptId !== undefined) {
       event.attemptId = state.attemptId;
     }
-    const eventResponse = await postJsonWithRetry({
-      url: `${state.serverUrl}/api/v1/ingest/events`,
-      bearerToken: oidcToken,
-      body: {
-        evaluationId: state.evaluationId,
-        events: [event],
-      },
-      fetchImpl,
-      sleep: deps.sleep,
-    });
-    if (!eventResponse.ok) {
-      throw new Error(`POST /api/v1/ingest/events failed: HTTP ${eventResponse.status}`);
+  }
+
+  if (event !== null) {
+    try {
+      const eventResponse = await postJsonWithRetry({
+        url: `${state.serverUrl}/api/v1/ingest/events`,
+        bearerToken: oidcToken,
+        body: {
+          evaluationId: state.evaluationId,
+          events: [event],
+        },
+        fetchImpl,
+        sleep: deps.sleep,
+      });
+      if (!eventResponse.ok) {
+        throw new Error(`POST /api/v1/ingest/events failed: HTTP ${eventResponse.status}`);
+      }
+    } catch (error) {
+      if (deferredError === null) {
+        deferredError = error;
+      }
     }
   }
 
@@ -163,6 +252,7 @@ export async function runActionPost(deps: ActionPostDeps = {}): Promise<ActionPo
     bearerToken: oidcToken,
     body: {
       evaluationId: state.evaluationId,
+      ...(isJobMode ? { buildId: state.buildId } : {}),
       status,
       evalError,
       ...(failureKind !== null ? { failureKind } : {}),
@@ -173,6 +263,9 @@ export async function runActionPost(deps: ActionPostDeps = {}): Promise<ActionPo
   });
   if (!completeResponse.ok) {
     throw new Error(`POST /api/v1/ingest/complete failed: HTTP ${completeResponse.status}`);
+  }
+  if (deferredError !== null) {
+    throw deferredError;
   }
 
   log(`unici finalized evaluation ${state.evaluationId} as ${status}`);

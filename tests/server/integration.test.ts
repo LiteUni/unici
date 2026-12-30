@@ -238,16 +238,26 @@ systems = ["aarch64-darwin"]
               nixName: "app-1.0",
               outputs: [{ name: "out", outPath: "/nix/store/app-out" }],
             },
+            {
+              attrPath: "packages.x86_64-linux.oom",
+              system: "x86_64-linux",
+              drvPath: "/nix/store/oom.drv",
+              nixName: "oom-1.0",
+              outputs: [{ name: "out", outPath: "/nix/store/oom-out" }],
+            },
           ],
         }),
       });
       expect(planResp.status).toBe(201);
       const planData = (await planResp.json()) as {
         evaluationId: string;
-        builds: Array<{ id: string }>;
+        builds: Array<{ id: string; attrPath: string }>;
       };
       const evalId = planData.evaluationId;
-      const buildId = planData.builds[0]!.id;
+      const buildId = planData.builds.find((b) => b.attrPath === "packages.x86_64-linux.app")!.id;
+      const oomBuildId = planData.builds.find(
+        (b) => b.attrPath === "packages.x86_64-linux.oom",
+      )!.id;
       expect(checkRunCalls.length).toBeGreaterThanOrEqual(1);
       // Verify check-run creation uses authenticated repo and server installation, not client binding
       expect(checkRunCalls[0]?.url).toContain("/repos/acme/widgets/check-runs");
@@ -317,7 +327,7 @@ systems = ["aarch64-darwin"]
       ).toBe(false);
       expect(dispatched).toHaveLength(0);
 
-      // oom triggers cloud fallback
+      // oom on a non-terminal build triggers cloud fallback
       const oomResp = await app.request("/api/v1/ingest/complete", {
         method: "POST",
         headers: {
@@ -326,7 +336,7 @@ systems = ["aarch64-darwin"]
         },
         body: JSON.stringify({
           evaluationId: evalId,
-          buildId,
+          buildId: oomBuildId,
           status: "failed",
           failureKind: "oom",
         }),
@@ -373,7 +383,7 @@ systems = ["aarch64-darwin"]
         }),
       });
       expect(completeResp.status).toBe(200);
-      expect(await getBuildById(db, buildId)).toMatchObject({ status: "succeeded" });
+      expect(await getBuildById(db, oomBuildId)).toMatchObject({ status: "succeeded" });
       expect(receivedFrames.some((f) => f.type === "control" && f.state === "eof")).toBe(true);
       expect(hub.subscriberCount(buildPipelineChannelKey(evalId))).toBe(0);
       expect(closeCalled).toBe(true);
@@ -431,13 +441,21 @@ systems = ["aarch64-darwin"]
       const notify2 = (await (
         await app.request("/xrpc/org.tangled.event.notifyEvent", {
           method: "POST",
-          headers: notifyHeaders,
+          headers: await authHeader(knotKeys.privateKey, knotDid, "org.tangled.event.notifyEvent"),
           body: JSON.stringify(notifyBody),
         })
       ).json()) as { pipelineId: string; created: boolean; deduplicated: boolean };
       expect(notify1.created).toBe(true);
       expect(notify2.deduplicated).toBe(true);
       expect(notify2.pipelineId).toBe(notify1.pipelineId);
+
+      // Replaying the exact same service-auth JWT jti is rejected
+      const replayResp = await app.request("/xrpc/org.tangled.event.notifyEvent", {
+        method: "POST",
+        headers: notifyHeaders,
+        body: JSON.stringify(notifyBody),
+      });
+      expect(replayResp.status).toBe(401);
 
       // Seed a queued build on the PR pipeline so approvePipeline dispatches it sandboxed
       const evalRow = await db.first<{ project_id: string; jobset_id: string }>(

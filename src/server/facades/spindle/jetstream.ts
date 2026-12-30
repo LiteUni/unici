@@ -9,6 +9,7 @@ import {
   setCursor,
   upsertJobset,
 } from "../../db/repository.ts";
+import { isDisallowedExternalHost } from "../../http/url.ts";
 import { buildTangledProjectSlug, parseRepoParam, parseSlugToRepo } from "./mapping.ts";
 
 export const defaultJetstreamCursorName = "jetstream_time_us";
@@ -59,6 +60,7 @@ interface TargetProjectMatch {
   id: string;
   slug: string;
   defaultBranch: string;
+  knotDid: string | null;
 }
 
 function nonEmpty(value: string | undefined): string | null {
@@ -135,12 +137,22 @@ async function findEnabledTangledProject(
     if (!project || !project.enabled || project.forge !== "tangled") {
       return null;
     }
-    return { id: project.id, slug: project.slug, defaultBranch: project.defaultBranch };
+    return {
+      id: project.id,
+      slug: project.slug,
+      defaultBranch: project.defaultBranch,
+      knotDid: project.knotDid ?? null,
+    };
   }
   const prefix = `${repoRef.did}/`;
   // Match with substr rather than LIKE so DID characters are never interpreted as wildcards
-  const matches = await db.all<{ id: string; slug: string; default_branch: string }>(
-    `SELECT id, slug, default_branch FROM projects
+  const matches = await db.all<{
+    id: string;
+    slug: string;
+    default_branch: string;
+    knot_did: string | null;
+  }>(
+    `SELECT id, slug, default_branch, knot_did FROM projects
      WHERE forge = 'tangled' AND enabled = 1 AND (slug = ? OR substr(slug, 1, ?) = ?)
      LIMIT 2`,
     [repoRef.did, prefix.length, prefix],
@@ -149,7 +161,12 @@ async function findEnabledTangledProject(
     return null;
   }
   const match = matches[0]!;
-  return { id: match.id, slug: match.slug, defaultBranch: match.default_branch };
+  return {
+    id: match.id,
+    slug: match.slug,
+    defaultBranch: match.default_branch,
+    knotDid: match.knot_did,
+  };
 }
 
 function extractCommitSha(record: TangledPullRecord): string | null {
@@ -185,6 +202,7 @@ export function createSpindleJetstreamEventHandler(params: {
     }
 
     let record: TangledPullRecord | null = null;
+    let verifiedViaKnot = false;
     if (event.commit.record !== undefined) {
       record = parsePullRecord(event.commit.record);
       if (!record) {
@@ -199,6 +217,7 @@ export function createSpindleJetstreamEventHandler(params: {
       if (!fetched) {
         return;
       }
+      verifiedViaKnot = true;
       record = parsePullRecord(fetched);
       if (!record) {
         return;
@@ -221,6 +240,7 @@ export function createSpindleJetstreamEventHandler(params: {
         rkey: event.commit.rkey,
       });
       if (fetched) {
+        verifiedViaKnot = true;
         const parsedFetched = parsePullRecord(fetched);
         if (parsedFetched) {
           record = parsedFetched;
@@ -245,20 +265,68 @@ export function createSpindleJetstreamEventHandler(params: {
       return;
     }
 
-    const pullRkey = resolvePullRkey(record, event.commit.rkey);
+    let targetProject = project;
+    let effectiveRecord = record;
+    let effectiveTargetBranch = targetBranch;
+    let effectiveCommitSha = commitSha;
+    const parsedSlug = parseSlugToRepo(project.slug);
+    const isTrustedIssuer =
+      event.did === parsedSlug.did || (project.knotDid !== null && event.did === project.knotDid);
+    if (!isTrustedIssuer && !verifiedViaKnot) {
+      // Third-party ATProto records must be confirmed via knot lookup and use the authoritative record returned
+      if (!context.fetchKnotRecord) {
+        return;
+      }
+      const verified = await context.fetchKnotRecord({
+        did: event.did,
+        collection: event.commit.collection,
+        rkey: event.commit.rkey,
+      });
+      if (!verified) {
+        return;
+      }
+      const parsedVerified = parsePullRecord(verified);
+      if (!parsedVerified) {
+        return;
+      }
+      effectiveRecord = parsedVerified;
+      effectiveTargetBranch = extractTargetBranch(effectiveRecord);
+      if (
+        event.commit.collection === "org.tangled.track.ticket" &&
+        effectiveTargetBranch === null
+      ) {
+        return;
+      }
+      const verifiedCommitSha = extractCommitSha(effectiveRecord);
+      if (verifiedCommitSha === null) {
+        return;
+      }
+      effectiveCommitSha = verifiedCommitSha;
+      const verifiedRepoRef = extractRepoRef(event.did, effectiveRecord);
+      if (!verifiedRepoRef) {
+        return;
+      }
+      const reResolvedProject = await findEnabledTangledProject(params.db, verifiedRepoRef);
+      if (!reResolvedProject) {
+        return;
+      }
+      targetProject = reResolvedProject;
+    }
+
+    const pullRkey = resolvePullRkey(effectiveRecord, event.commit.rkey);
     const jobset = await upsertJobset(params.db, {
-      projectId: project.id,
+      projectId: targetProject.id,
       name: `pull-${pullRkey}`,
-      branch: targetBranch ?? project.defaultBranch,
+      branch: effectiveTargetBranch ?? targetProject.defaultBranch,
     });
     const { evaluation, created } = await findOrCreateEvaluation(params.db, {
-      projectId: project.id,
+      projectId: targetProject.id,
       jobsetId: jobset.id,
-      commitSha,
-      gitRef: targetBranch,
+      commitSha: effectiveCommitSha,
+      gitRef: effectiveTargetBranch,
       trustTier: "ephemeral_sandboxed",
     });
-    const parsedSlug = parseSlugToRepo(project.slug);
+    const targetSlug = parseSlugToRepo(targetProject.slug);
     const externalRef = `jetstream:${event.commit.collection}:${event.commit.rkey}`;
     const alreadyBound =
       !created &&
@@ -272,8 +340,8 @@ export function createSpindleJetstreamEventHandler(params: {
       await addEvalBinding(params.db, {
         evaluationId: evaluation.id,
         platform: "tangled",
-        repoDid: parsedSlug.did,
-        repoName: parsedSlug.name,
+        repoDid: targetSlug.did,
+        repoName: targetSlug.name,
         pipelineId: evaluation.id,
         pullRkey,
         externalRef,
@@ -344,6 +412,9 @@ export function validateJetstreamEndpoint(endpoint: string): URL {
     throw new Error("Jetstream endpoint must not include credentials");
   }
   if (url.protocol === "wss:") {
+    if (isDisallowedExternalHost(url.hostname)) {
+      throw new Error("Jetstream endpoint host is not allowed");
+    }
     return url;
   }
   if (url.protocol === "ws:" && isLoopbackHost(url.hostname)) {

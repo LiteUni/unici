@@ -8,6 +8,7 @@ const nixEvalJobSchema = v.looseObject({
   attrPath: v.optional(v.union([v.string(), v.array(v.string())])),
   system: v.optional(v.string()),
   drvPath: v.optional(v.string()),
+  outputPath: v.optional(v.string()),
   name: v.optional(v.string()),
   outputs: v.optional(v.record(v.string(), v.string())),
   isCached: v.optional(v.boolean()),
@@ -28,7 +29,7 @@ export interface ParsedNixEvalJobs {
   errors: NixEvalAttributeError[];
 }
 
-function resolveAttrPath(job: NixEvalJob): string {
+function resolveAttrPath(job: NixEvalJob, hasOutputPath: boolean): string {
   if (typeof job.attr === "string" && job.attr.length > 0) {
     return job.attr;
   }
@@ -38,33 +39,40 @@ function resolveAttrPath(job: NixEvalJob): string {
   if (Array.isArray(job.attrPath) && job.attrPath.length > 0) {
     return job.attrPath.join(".");
   }
+  // nix-actions target arrays omit attr/attrPath and identify targets via name + outputPath
+  if (hasOutputPath && typeof job.name === "string" && job.name.length > 0) {
+    return job.name;
+  }
   return "";
 }
 
 function convertEvalJob(job: NixEvalJob, result: ParsedNixEvalJobs): void {
-  const attrPath = resolveAttrPath(job);
+  const outputPath =
+    typeof job.outputPath === "string" && job.outputPath.length > 0 ? job.outputPath : null;
+  const attrPath = resolveAttrPath(job, outputPath !== null);
   if (typeof job.error === "string" && job.error.length > 0) {
     result.errors.push({ attrPath: attrPath || "<unknown>", error: job.error });
     return;
   }
-  if (
-    attrPath.length === 0 ||
-    !job.system ||
-    !job.drvPath ||
-    !job.name ||
-    job.outputs === undefined
-  ) {
+  const drvPath =
+    typeof job.drvPath === "string" && job.drvPath.length > 0 ? job.drvPath : outputPath;
+  const outputs =
+    job.outputs !== undefined
+      ? Object.entries(job.outputs).map(([name, outPath]) => ({
+          name,
+          outPath,
+        }))
+      : outputPath !== null
+        ? [{ name: "out", outPath: outputPath }]
+        : null;
+  if (attrPath.length === 0 || !job.system || !drvPath || !job.name || outputs === null) {
     throw new Error(`Invalid nix-eval-jobs entry for "${attrPath || "<unknown>"}"`);
   }
-  const outputs = Object.entries(job.outputs).map(([name, outPath]) => ({
-    name,
-    outPath,
-  }));
   const isCached = job.isCached ?? job.cacheStatus === "cached";
   result.builds.push({
     attrPath,
     system: job.system,
-    drvPath: job.drvPath,
+    drvPath,
     nixName: job.name,
     isCached,
     priority: 100,

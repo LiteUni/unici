@@ -73,6 +73,8 @@ describe("jetstream URL validation", () => {
     );
     expect(validateJetstreamEndpoint("ws://127.0.0.1:6008/subscribe").protocol).toBe("ws:");
     expect(() => validateJetstreamEndpoint("ws://jetstream.example.com/subscribe")).toThrow();
+    expect(() => validateJetstreamEndpoint("wss://127.0.0.1/subscribe")).toThrow();
+    expect(() => validateJetstreamEndpoint("wss://10.0.0.1/subscribe")).toThrow();
     expect(() => validateJetstreamEndpoint("wss://user:pass@jetstream.example.com")).toThrow();
 
     const url = new URL(
@@ -344,9 +346,13 @@ describe("createSpindleJetstreamEventHandler", () => {
           },
         },
       };
+      // Unverified third-party contributor event without fetchKnotRecord is dropped
       await handler(pullEvent, {});
+      expect(await listJobsetsForProject(db, project.id)).toHaveLength(0);
+
+      await handler(pullEvent, { fetchKnotRecord: async () => pullEvent.commit.record ?? null });
       // Replaying the same event must not duplicate eval_bindings
-      await handler(pullEvent, {});
+      await handler(pullEvent, { fetchKnotRecord: async () => pullEvent.commit.record ?? null });
 
       const patchEvent: JetstreamEvent = {
         did: "did:plc:contributor",
@@ -365,10 +371,10 @@ describe("createSpindleJetstreamEventHandler", () => {
           },
         },
       };
-      await handler(patchEvent, {});
+      await handler(patchEvent, { fetchKnotRecord: async () => patchEvent.commit.record ?? null });
 
       const knotFallbackEvent: JetstreamEvent = {
-        did: repoDid,
+        did: "did:plc:contributor",
         time_us: 3,
         kind: "commit",
         commit: {
@@ -378,12 +384,18 @@ describe("createSpindleJetstreamEventHandler", () => {
           rkey: "patch-knot",
         },
       };
+      let knotFetchCount = 0;
       await handler(knotFallbackEvent, {
-        fetchKnotRecord: async () => ({
-          target: { branch: "main", repo: `${repoDid}/widgets` },
-          commit: "sha-from-knot",
-        }),
+        fetchKnotRecord: async () => {
+          knotFetchCount += 1;
+          return {
+            target: { branch: "main", repo: `${repoDid}/widgets` },
+            commit: "sha-from-knot",
+          };
+        },
       });
+      // Reuse the initial knot lookup instead of fetching again to verify third-party DID
+      expect(knotFetchCount).toBe(1);
 
       const ticketPrEvent: JetstreamEvent = {
         did: repoDid,
@@ -429,6 +441,33 @@ describe("createSpindleJetstreamEventHandler", () => {
         repoName: "widgets",
         pullRkey: "pr10",
       });
+
+      // Third-party event uses authoritative knot record instead of spoofed event.commit.record
+      const spoofedPullEvent: JetstreamEvent = {
+        did: "did:plc:contributor",
+        time_us: 10,
+        kind: "commit",
+        commit: {
+          rev: "r10",
+          operation: "create",
+          collection: "org.tangled.repo.pull",
+          rkey: "pr-auth",
+          record: {
+            target: { repo: `${repoDid}/widgets`, branch: "main" },
+            source: { sha: "sha-spoofed" },
+          },
+        },
+      };
+      await handler(spoofedPullEvent, {
+        fetchKnotRecord: async () => ({
+          target: { repo: `${repoDid}/widgets`, branch: "main" },
+          source: { sha: "sha-authoritative" },
+        }),
+      });
+      const authEval = await db.first<{ commit_sha: string }>(
+        "SELECT commit_sha FROM evaluations WHERE commit_sha IN ('sha-spoofed', 'sha-authoritative')",
+      );
+      expect(authEval?.commit_sha).toBe("sha-authoritative");
     } finally {
       db.close();
     }

@@ -34,7 +34,7 @@ node ./src/cli/index.ts keygen --hostname ci.example.com
 
 ## Configuration
 
-All runtime environment variables are parsed and validated by `loadServerConfig` in `src/server/config/config.ts` (`ServerRuntimeEnv`). Storage defaults to D1 on Workers when `LIBSQL_URL` is unset and switches to libSQL when `LIBSQL_URL` is set (`LIBSQL_AUTH_TOKEN` carries credentials separately).
+All runtime environment variables are parsed and validated by `loadServerConfig` in `src/server/config/config.ts` (`ServerRuntimeEnv`). Storage defaults to D1 on Workers when `LIBSQL_URL` is unset and switches to libSQL when `LIBSQL_URL` is set (`LIBSQL_AUTH_TOKEN` carries credentials separately). GitHub OIDC and webhook ingestion accept pre-registered enabled projects and repositories whose owner appears in `UNICI_ALLOWED_OWNERS` (comma-separated or JSON array, defaulting new auto-registered repositories to private visibility unless confirmed public).
 
 Deploy configuration for Cloudflare Workers lives in `cloudflare.config.ts` and `.github/workflows/deploy.yml`. Deployment runs on `workflow_dispatch` or when repository variable `UNICI_DEPLOY` is `'true'`.
 
@@ -42,7 +42,9 @@ Nix packaging and the systemd service module live in `flake.nix` and `nix/nixos-
 
 ## GitHub Action
 
-Reference the composite/Node action defined in `action.yml` after building `action/dist/*.mjs` with `pnpm run build:action`. It requests a GitHub Actions OIDC token (`id-token: write`), submits evaluation plans to `/api/v1/ingest/plan`, streams bounded build logs to `/api/v1/ingest/events`, and reports final outcomes to `/api/v1/ingest/complete`.
+Reference `action.yml` (`LiteUni/unici`) in a job with `id-token: write`, and pair it with `status/action.yml` (`LiteUni/unici/status`, `if: always()`) at the end of the job so the post step receives the real final `${{ job.status }}`. Prebuilt bundles are tracked in `action/dist/*.mjs` and verified against `pnpm run build:action` in `.github/workflows/ci.yml`.
+
+Set `mode: auto` (default) to run `nix-eval-jobs` when `targets-file` or `flake.nix` is present and fall back to a synthetic job entry otherwise, `mode: nix` for Nix repositories (including `nix-actions` target arrays), or `mode: job` for non-Nix jobs. Matrix jobs in `job` mode share `GITHUB_JOB`, so pass a unique `job-name` per matrix leg (for example `check-${{ matrix.os }}-${{ matrix.node }}`) to avoid colliding on `job:gha:<runId>:<attempt>:<jobName>`. See `action.yml` and `status/action.yml` for all inputs and outputs.
 
 ## License
 

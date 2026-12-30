@@ -1,0 +1,12 @@
+name: unici-status
+description: "Record the final GitHub Actions job status for the unici post step (run with if: always() at job end)"
+inputs:
+  status:
+    description: "Final job status (typically ${{ job.status }}: success, failure, or cancelled)"
+    required: true
+  state-file:
+    description: Optional path to the unici state file (defaults to UNICI_STATE_FILE)
+    required: false
+runs:
+  using: node24
+  main: ../action/dist/status.mjs

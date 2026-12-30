@@ -35,14 +35,13 @@ import {
   listAttemptsForBuild,
   listBuildsForEvaluation,
   listEvalBindings,
-  listProjects,
   onBuildTerminal,
   recordAttemptHeartbeat,
   upsertBuildPlan,
   upsertJobset,
 } from "../db/repository.ts";
 import { readBoundedJsonBody } from "../http/body.ts";
-import { extractRepoFullNameFromUrl } from "../http/url.ts";
+import { resolveGitHubProject } from "./github-projects.ts";
 import type { ComputeProvider } from "../providers/provider.ts";
 import {
   computeResourceRequirements,
@@ -110,6 +109,7 @@ export interface GithubIngestDeps {
   onEvaluationUpdated?: (params: {
     evaluation: Evaluation;
     builds: Build[];
+    changedBuildIds?: readonly string[];
   }) => void | Promise<void>;
   dispatchFallbackFn?: typeof dispatchFallback;
 }
@@ -186,15 +186,6 @@ function splitUtf8Chunks(text: string, maxBytes: number): string[] {
     offset = end;
   }
   return chunks;
-}
-
-function projectMatchesRepo(project: Pick<Project, "slug" | "repoUrl">, repo: string): boolean {
-  const target = repo.toLowerCase();
-  if (project.slug.toLowerCase() === target) {
-    return true;
-  }
-  const fromUrl = extractRepoFullNameFromUrl(project.repoUrl);
-  return fromUrl === target;
 }
 
 function extractBearerToken(headerValue: string | undefined): string | null {
@@ -358,17 +349,30 @@ async function authorizeGithubOidc(
       error: "OIDC token missing required repository/run binding claims",
     };
   }
-  const projects = await listProjects(deps.db);
-  const project = projects.find((entry) => entry.enabled && projectMatchesRepo(entry, repo));
-  if (!project) {
-    return { ok: false, status: 403, error: `repository ${repo} is not allowlisted` };
+  const visibility =
+    stringClaim(claims, "repository_visibility") === "public" ? "public" : "private";
+  const resolved = await resolveGitHubProject({
+    db: deps.db,
+    repoFullName: repo,
+    allowedOwners: deps.config.allowedOwners,
+    visibility,
+  });
+  if (!resolved.ok) {
+    return {
+      ok: false,
+      status: 403,
+      error:
+        resolved.reason === "disabled"
+          ? `repository ${repo} is disabled`
+          : `repository ${repo} is not allowlisted`,
+    };
   }
   return {
     ok: true,
     claims,
     repo,
     oidcBinding: { repositoryId, runId, runAttempt, sha, ref },
-    project,
+    project: resolved.project,
   };
 }
 
@@ -461,6 +465,52 @@ function deriveEvaluationStatusFromBuilds(builds: readonly Build[]): Evaluation[
   return "succeeded";
 }
 
+async function reconcileEvaluationStatusFromBuilds(params: {
+  db: SqlDatabase;
+  evaluationId: string;
+  fallbackStatus: Evaluation["status"];
+  evalError?: string | null;
+  finishedAt: number;
+}): Promise<void> {
+  const evalError = params.evalError ?? null;
+  const activeCountExpr =
+    "(SELECT SUM(CASE WHEN status IN ('blocked', 'queued', 'running') THEN 1 ELSE 0 END) FROM builds WHERE evaluation_id = evaluations.id)";
+  const buildCountExpr = "(SELECT COUNT(*) FROM builds WHERE evaluation_id = evaluations.id)";
+  const failedCountExpr =
+    "(SELECT SUM(CASE WHEN status IN ('failed_build', 'dependency_failed', 'aborted_infra') THEN 1 ELSE 0 END) FROM builds WHERE evaluation_id = evaluations.id)";
+  const cancelledCountExpr =
+    "(SELECT SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) FROM builds WHERE evaluation_id = evaluations.id)";
+  await params.db.run(
+    `UPDATE evaluations
+     SET status = CASE
+           WHEN ${buildCountExpr} = 0 THEN ?
+           WHEN ${activeCountExpr} > 0 THEN 'running'
+           WHEN ${failedCountExpr} > 0 THEN 'failed'
+           WHEN ${cancelledCountExpr} > 0 THEN 'cancelled'
+           ELSE 'succeeded'
+         END,
+         eval_error = CASE
+           WHEN ? IS NOT NULL THEN ?
+           WHEN ${buildCountExpr} > 0 AND (${activeCountExpr} > 0 OR ${failedCountExpr} > 0) THEN eval_error
+           ELSE NULL
+         END,
+         finished_at = CASE
+           WHEN ${buildCountExpr} > 0 AND ${activeCountExpr} > 0 THEN NULL
+           WHEN ${buildCountExpr} = 0 AND ? IN ('pending', 'running') THEN NULL
+           ELSE COALESCE(finished_at, ?)
+         END
+     WHERE id = ?`,
+    [
+      params.fallbackStatus,
+      evalError,
+      evalError,
+      params.fallbackStatus,
+      params.finishedAt,
+      params.evaluationId,
+    ],
+  );
+}
+
 function parseRepoOwnerAndName(repoFullName: string | null | undefined): {
   owner: string | null;
   repo: string | null;
@@ -482,7 +532,11 @@ async function resolveCacheAccess(params: {
   repoFullName: string | null;
   prNumber: number | null;
   gitRef: string | null;
-}): Promise<{ substituters: string[]; writeCredentials: CacheWriteCredentials[] }> {
+}): Promise<{
+  substituters: string[];
+  extraTrustedPublicKeys: string[];
+  writeCredentials: CacheWriteCredentials[];
+}> {
   const { owner, repo } = parseRepoOwnerAndName(params.repoFullName);
   const ctx = {
     trustTier: params.trustTier,
@@ -494,19 +548,28 @@ async function resolveCacheAccess(params: {
   };
   const sorted = params.caches.toSorted((a, b) => a.priority - b.priority);
   const substituters: string[] = [];
+  const extraTrustedPublicKeys: string[] = [];
   const writeCredentials: CacheWriteCredentials[] = [];
   for (const cache of sorted) {
-    for (const url of cache.resolveReadUrls(ctx)) {
+    const readUrls = cache.resolveReadUrls(ctx);
+    for (const url of readUrls) {
       if (!substituters.includes(url)) {
         substituters.push(url);
       }
+    }
+    if (
+      readUrls.length > 0 &&
+      cache.publicKey &&
+      !extraTrustedPublicKeys.includes(cache.publicKey)
+    ) {
+      extraTrustedPublicKeys.push(cache.publicKey);
     }
     const creds = await cache.issueWriteCredentials(ctx);
     if (creds !== null) {
       writeCredentials.push(creds);
     }
   }
-  return { substituters, writeCredentials };
+  return { substituters, extraTrustedPublicKeys, writeCredentials };
 }
 
 async function finalizeBuildOrFallback(params: {
@@ -550,7 +613,25 @@ async function finalizeBuildOrFallback(params: {
   }
 
   const attempts = await listAttemptsForBuild(deps.db, build.id);
+  // Exclude only pre-dispatch failures that were never accepted or started by a provider
+  const executedAttempts = attempts.filter(
+    (attempt) =>
+      !(
+        attempt.failureKind === "dispatch_error" &&
+        attempt.externalRunId === null &&
+        attempt.lastHeartbeatAt === null
+      ),
+  );
+  const failedProviderIds = [
+    ...new Set(
+      executedAttempts
+        .filter((attempt) => attempt.status === "infra_error" || attempt.status === "build_error")
+        .map((attempt) => attempt.providerId)
+        .filter((providerId): providerId is string => providerId !== null),
+    ),
+  ];
   const maxAttempts = deps.maxAttempts ?? defaultMaxAttempts;
+  const remainingAttempts = maxAttempts - executedAttempts.length;
   const providers = deps.providers ?? [];
   const claimSecret = deps.config.claimSecret;
 
@@ -566,7 +647,7 @@ async function finalizeBuildOrFallback(params: {
     });
   }
 
-  if (attempts.length < maxAttempts && providers.length > 0 && claimSecret) {
+  if (remainingAttempts > 0 && providers.length > 0 && claimSecret) {
     const dispatcher = deps.dispatchFallbackFn ?? dispatchFallback;
     const result = await dispatcher({
       db: deps.db,
@@ -583,6 +664,8 @@ async function finalizeBuildOrFallback(params: {
       gitRef: evaluation.gitRef,
       commitSha: evaluation.commitSha,
       trustTier: build.trustTier,
+      maxDispatchAttempts: remainingAttempts,
+      failedProviderIds,
     });
     if (result.dispatched) {
       return {
@@ -632,7 +715,7 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
       return c.json({ error: parsed.issues[0]?.message ?? "invalid plan payload" }, 400);
     }
     const body = parsed.output;
-    if (body.projectSlug !== auth.project.slug) {
+    if (body.projectSlug.toLowerCase() !== auth.project.slug.toLowerCase()) {
       return c.json({ error: "projectSlug does not match authenticated repository" }, 403);
     }
     if (body.commitSha !== auth.oidcBinding.sha) {
@@ -725,12 +808,19 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
       trustTier: effectiveTrustTier,
       builds: body.builds,
     });
-    await deps.db.run(
-      "UPDATE evaluations SET status = CASE WHEN status = 'pending' THEN 'running' ELSE status END WHERE id = ?",
-      [evaluation.id],
-    );
+    await reconcileEvaluationStatusFromBuilds({
+      db: deps.db,
+      evaluationId: evaluation.id,
+      fallbackStatus: "running",
+      evalError: null,
+      finishedAt: Date.now(),
+    });
     const refreshedEval = (await getEvaluationById(deps.db, evaluation.id)) ?? evaluation;
-    await deps.onEvaluationUpdated?.({ evaluation: refreshedEval, builds });
+    const submittedDrvPaths = new Set(body.builds.map((entry) => entry.drvPath));
+    const changedBuildIds = builds
+      .filter((build) => submittedDrvPaths.has(build.drvPath))
+      .map((build) => build.id);
+    await deps.onEvaluationUpdated?.({ evaluation: refreshedEval, builds, changedBuildIds });
     return c.json(
       { evaluationId: refreshedEval.id, evaluation: refreshedEval, created, builds },
       created ? 201 : 200,
@@ -984,9 +1074,18 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
       fallbackProviderId: null,
     };
 
+    let unblockedBuildIds: string[] = [];
+    let dependencyFailedBuildIds: string[] = [];
     if (body.buildId && body.status === "failed" && detectedFailure !== null) {
       const targetBuild = await getBuildById(deps.db, body.buildId);
-      if (targetBuild && targetBuild.evaluationId === evaluation.id) {
+      if (
+        targetBuild &&
+        targetBuild.evaluationId === evaluation.id &&
+        !terminalStatusSet.has(targetBuild.status) &&
+        targetBuild.currentAttemptId === null &&
+        !targetBuild.drvPath.startsWith("job:gha:") &&
+        !targetBuild.drvPath.startsWith("fallback:gha:")
+      ) {
         const finalized = await finalizeBuildOrFallback({
           deps,
           build: targetBuild,
@@ -995,6 +1094,8 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
           failureKind: detectedFailure,
           finishedAt,
         });
+        unblockedBuildIds = finalized.unblockedBuildIds;
+        dependencyFailedBuildIds = finalized.dependencyFailedBuildIds;
         fallbackResult = {
           dispatchedFallback: finalized.dispatchedFallback,
           fallbackAttemptId: finalized.fallbackAttemptId,
@@ -1003,21 +1104,40 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
       }
     }
 
-    const nextEvalStatus: Evaluation["status"] = fallbackResult.dispatchedFallback
-      ? "running"
-      : body.status;
-    await deps.db.run(
-      "UPDATE evaluations SET status = ?, eval_error = ?, finished_at = ? WHERE id = ?",
-      [
-        nextEvalStatus,
-        body.evalError ?? null,
-        fallbackResult.dispatchedFallback ? null : finishedAt,
-        evaluation.id,
-      ],
-    );
-    const updatedEval = (await getEvaluationById(deps.db, evaluation.id)) ?? evaluation;
+    if (body.buildId !== undefined || fallbackResult.dispatchedFallback) {
+      await reconcileEvaluationStatusFromBuilds({
+        db: deps.db,
+        evaluationId: evaluation.id,
+        fallbackStatus: fallbackResult.dispatchedFallback ? "running" : body.status,
+        evalError: body.evalError ?? null,
+        finishedAt,
+      });
+    } else {
+      await deps.db.run(
+        `UPDATE evaluations
+         SET status = ?,
+             eval_error = CASE WHEN ? IS NOT NULL THEN ? WHEN ? IN ('running', 'failed') THEN eval_error ELSE NULL END,
+             finished_at = ?
+         WHERE id = ?`,
+        [
+          body.status,
+          body.evalError ?? null,
+          body.evalError ?? null,
+          body.status,
+          finishedAt,
+          evaluation.id,
+        ],
+      );
+    }
     const builds = await listBuildsForEvaluation(deps.db, evaluation.id);
-    await deps.onEvaluationUpdated?.({ evaluation: updatedEval, builds });
+    const updatedEval = (await getEvaluationById(deps.db, evaluation.id)) ?? evaluation;
+    await deps.onEvaluationUpdated?.({
+      evaluation: updatedEval,
+      builds,
+      ...(body.buildId !== undefined
+        ? { changedBuildIds: [body.buildId, ...unblockedBuildIds, ...dependencyFailedBuildIds] }
+        : {}),
+    });
     return c.json({
       evaluation: updatedEval,
       builds,
@@ -1050,12 +1170,18 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
     if (!attemptRow) {
       return c.json({ error: "attempt not found" }, 404);
     }
-    if (attemptRow.status !== "dispatched" && attemptRow.status !== "running") {
+    if (attemptRow.status !== "dispatched") {
       return c.json({ error: `attempt is already ${attemptRow.status}` }, 409);
     }
     const build = await getBuildById(deps.db, attemptRow.build_id);
     if (!build) {
       return c.json({ error: "build not found" }, 404);
+    }
+    if (build.currentAttemptId !== attemptRow.id) {
+      return c.json({ error: "attempt is no longer active for this build" }, 409);
+    }
+    if (build.status !== "queued" && build.status !== "running") {
+      return c.json({ error: `build is already ${build.status}` }, 409);
     }
     const evaluation = await getEvaluationById(deps.db, build.evaluationId);
     if (!evaluation) {
@@ -1070,7 +1196,8 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
     }
 
     const now = Date.now();
-    await deps.db.batch([
+    // Transition dispatched -> running atomically and require active build so replayed or cancelled attempts cannot receive writeCredentials
+    const batchResults = await deps.db.batch([
       {
         sql: `UPDATE attempts
               SET status = 'running',
@@ -1078,7 +1205,7 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
                   runner_name = COALESCE(?, runner_name),
                   provider_id = COALESCE(?, provider_id),
                   external_run_id = COALESCE(?, external_run_id)
-              WHERE id = ?`,
+              WHERE id = ? AND status = 'dispatched'`,
         params: [
           now,
           parsed.output.runnerName ?? null,
@@ -1088,10 +1215,15 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
         ],
       },
       {
-        sql: "UPDATE builds SET status = 'running', current_attempt_id = ?, updated_at = ? WHERE id = ?",
-        params: [attemptRow.id, now, build.id],
+        sql: `UPDATE builds
+              SET status = 'running', current_attempt_id = ?, updated_at = ?
+              WHERE id = ? AND current_attempt_id = ? AND status IN ('queued', 'running')`,
+        params: [attemptRow.id, now, build.id, attemptRow.id],
       },
     ]);
+    if ((batchResults[0]?.changes ?? 0) === 0 || (batchResults[1]?.changes ?? 0) === 0) {
+      return c.json({ error: "attempt is already claimed or build is no longer active" }, 409);
+    }
 
     const requirements = await computeResourceRequirements(deps.db, {
       projectId: build.projectId,
@@ -1139,6 +1271,9 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
       diskGbHint: requirements.requiredDiskGb,
       timeoutSecHint: requirements.requiredTimeoutSec,
       substituters: cacheAccess.substituters,
+      ...(cacheAccess.extraTrustedPublicKeys.length > 0
+        ? { extraTrustedPublicKeys: cacheAccess.extraTrustedPublicKeys }
+        : {}),
       heartbeatIntervalSec: deps.heartbeatIntervalSec ?? defaultHeartbeatIntervalSec,
       ...(cacheAccess.writeCredentials.length > 0
         ? { writeCredentials: cacheAccess.writeCredentials }
@@ -1416,7 +1551,11 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
       });
     }
     const updatedEval = (await getEvaluationById(deps.db, evaluation.id)) ?? evaluation;
-    await deps.onEvaluationUpdated?.({ evaluation: updatedEval, builds });
+    await deps.onEvaluationUpdated?.({
+      evaluation: updatedEval,
+      builds,
+      changedBuildIds: [build.id, ...unblockedBuildIds, ...dependencyFailedBuildIds],
+    });
 
     return c.json({
       attempt,

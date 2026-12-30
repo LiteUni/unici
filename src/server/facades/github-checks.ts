@@ -1,6 +1,7 @@
 import * as v from "valibot";
 import type { Build, BuildStatus } from "../../shared/protocol.ts";
 import { signGitHubAppJwt } from "../crypto/jwt.ts";
+import { readBoundedBytes } from "../http/body.ts";
 import {
   assertSafePathSegment,
   assertSafeRepoSlug,
@@ -10,6 +11,9 @@ import {
 
 const defaultGitHubApiBaseUrl = "https://api.github.com";
 const tokenRefreshSkewMs = 60_000;
+const maxCheckOutputTextChars = 60_000;
+const maxGitHubContentBytes = 512 * 1024;
+const textDecoder = new TextDecoder();
 export const individualCheckRunThreshold = 15;
 
 const installationTokenResponseSchema = v.object({
@@ -138,6 +142,101 @@ export async function fetchCheckRunAnnotations(params: {
   return v.parse(v.array(checkRunAnnotationSchema), await response.json());
 }
 
+const workflowRunResponseSchema = v.object({
+  event: v.optional(v.nullable(v.string())),
+  head_repository: v.optional(v.nullable(v.object({ full_name: v.string() }))),
+  pull_requests: v.optional(v.array(v.object({ number: v.number() })), []),
+});
+
+export async function fetchGitHubRepoFileText(params: {
+  repoFullName: string;
+  filePath: string;
+  ref: string;
+  token: string;
+  apiBaseUrl?: string;
+  allowInsecureLocalhost?: boolean;
+  fetchImpl?: typeof fetch;
+}): Promise<string | null> {
+  const apiBaseUrl = normalizeExternalApiBaseUrl(
+    params.apiBaseUrl ?? defaultGitHubApiBaseUrl,
+    "github apiBaseUrl",
+    { allowInsecureLocalhost: params.allowInsecureLocalhost },
+  );
+  const safeRepo = assertSafeRepoSlug(params.repoFullName, "github repoFullName");
+  const safePath = params.filePath
+    .split("/")
+    .map((segment) => assertSafePathSegment(segment, "github filePath"))
+    .join("/");
+  const url = new URL(`${apiBaseUrl}/repos/${safeRepo}/contents/${safePath}`);
+  url.searchParams.set("ref", params.ref);
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const response = await fetchImpl(url.toString(), {
+    method: "GET",
+    redirect: "error",
+    signal: AbortSignal.timeout(5_000),
+    headers: {
+      authorization: `Bearer ${params.token}`,
+      accept: "application/vnd.github.raw+json",
+      "x-github-api-version": "2022-11-28",
+      "user-agent": "unici",
+    },
+  });
+  if (response.status === 404) {
+    return null;
+  }
+  if (!response.ok) {
+    throw new Error(`GitHub contents request failed (${params.filePath}): HTTP ${response.status}`);
+  }
+  const bytesResult = await readBoundedBytes(response, maxGitHubContentBytes, params.filePath);
+  if (!bytesResult.ok) {
+    throw new Error(`GitHub contents response rejected (${params.filePath}): ${bytesResult.error}`);
+  }
+  return textDecoder.decode(bytesResult.value);
+}
+
+export async function fetchWorkflowRunTriggerContext(params: {
+  repoFullName: string;
+  workflowRunId: number;
+  token: string;
+  apiBaseUrl?: string;
+  allowInsecureLocalhost?: boolean;
+  fetchImpl?: typeof fetch;
+}): Promise<{ trigger: string | null; prNumber: number | null; isForkPr: boolean }> {
+  const apiBaseUrl = normalizeExternalApiBaseUrl(
+    params.apiBaseUrl ?? defaultGitHubApiBaseUrl,
+    "github apiBaseUrl",
+    { allowInsecureLocalhost: params.allowInsecureLocalhost },
+  );
+  const safeRepo = assertSafeRepoSlug(params.repoFullName, "github repoFullName");
+  const safeRunId = assertSafePathSegment(String(params.workflowRunId), "github workflowRunId");
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const response = await fetchImpl(`${apiBaseUrl}/repos/${safeRepo}/actions/runs/${safeRunId}`, {
+    method: "GET",
+    redirect: "error",
+    signal: AbortSignal.timeout(5_000),
+    headers: {
+      authorization: `Bearer ${params.token}`,
+      accept: "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+      "user-agent": "unici",
+    },
+  });
+  if (!response.ok) {
+    throw new Error(`GitHub workflow run request failed: HTTP ${response.status}`);
+  }
+  const parsed = v.parse(workflowRunResponseSchema, await response.json());
+  const prNumber = parsed.pull_requests[0]?.number ?? null;
+  const headRepo = parsed.head_repository?.full_name;
+  const isForkPr =
+    prNumber !== null &&
+    (headRepo === undefined || headRepo.toLowerCase() !== params.repoFullName.toLowerCase());
+  return {
+    trigger: parsed.event ?? null,
+    prNumber,
+    isForkPr,
+  };
+}
+
 export interface CheckRunPayload {
   name: string;
   head_sha: string;
@@ -209,10 +308,18 @@ export function buildCheckRunPayloads(params: {
   headSha: string;
   builds: readonly Build[];
   publicBaseUrl: string;
+  changedBuildIds?: readonly string[];
 }): CheckRunPayload[] {
   const detailsUrl = `${stripTrailingSlashes(params.publicBaseUrl)}/eval/${encodeURIComponent(params.evaluationId)}`;
+  const changedSet =
+    params.changedBuildIds && params.changedBuildIds.length > 0
+      ? new Set(params.changedBuildIds)
+      : null;
   if (params.builds.length <= individualCheckRunThreshold) {
-    return params.builds.map((build) => {
+    const selectedBuilds = changedSet
+      ? params.builds.filter((build) => changedSet.has(build.id))
+      : params.builds;
+    return selectedBuilds.map((build) => {
       const state = mapBuildStatusToCheckState(build.status);
       return {
         name: `${build.attrPath} (${build.system})`,
@@ -236,10 +343,18 @@ export function buildCheckRunPayloads(params: {
     bySystem.set(build.system, group);
   }
 
+  const affectedSystems = changedSet
+    ? new Set(
+        params.builds.filter((build) => changedSet.has(build.id)).map((build) => build.system),
+      )
+    : null;
   const payloads: CheckRunPayload[] = [];
   for (const [system, group] of [...bySystem.entries()].toSorted(([a], [b]) =>
     a.localeCompare(b),
   )) {
+    if (affectedSystems && !affectedSystems.has(system)) {
+      continue;
+    }
     const state = summarizeSystemStatus(group);
     const counts = {
       succeeded: group.filter((b) => b.status === "succeeded" || b.status === "cached").length,
@@ -259,6 +374,24 @@ export function buildCheckRunPayloads(params: {
       (build) =>
         `| \`${escapeMarkdownCell(build.attrPath)}\` | ${escapeMarkdownCell(build.status)} | \`${escapeMarkdownCell(build.drvPath)}\` |`,
     );
+    const lines = [...header];
+    let textLength = lines.join("\n").length;
+    let omittedCount = 0;
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i]!;
+      if (textLength + 1 + row.length > maxCheckOutputTextChars) {
+        omittedCount = rows.length - i;
+        break;
+      }
+      lines.push(row);
+      textLength += 1 + row.length;
+    }
+    if (omittedCount > 0) {
+      lines.push("");
+      lines.push(
+        `Truncated ${omittedCount} additional build(s). [View full evaluation](${detailsUrl}).`,
+      );
+    }
     payloads.push({
       name: `unici (${system})`,
       head_sha: params.headSha,
@@ -269,7 +402,7 @@ export function buildCheckRunPayloads(params: {
       output: {
         title: `${system}: ${counts.succeeded} ok, ${counts.failed} failed, ${counts.active} pending`,
         summary: `Aggregated ${group.length} builds for \`${system}\` (${counts.succeeded} succeeded/cached, ${counts.failed} failed, ${counts.active} active, ${counts.cancelled} cancelled). [View evaluation](${detailsUrl}).`,
-        text: [...header, ...rows].join("\n"),
+        text: lines.join("\n"),
       },
     });
   }
@@ -286,6 +419,7 @@ export async function projectEvaluationChecks(params: {
   apiBaseUrl?: string;
   allowInsecureLocalhost?: boolean;
   existingCheckRunIds?: ReadonlyMap<string, number>;
+  changedBuildIds?: readonly string[];
   onCheckRunUpserted?: (externalId: string, checkRunId: number) => Promise<void>;
   fetchImpl?: typeof fetch;
 }): Promise<Array<{ id: number; name: string; htmlUrl: string | null }>> {
@@ -301,6 +435,7 @@ export async function projectEvaluationChecks(params: {
     headSha: params.headSha,
     builds: params.builds,
     publicBaseUrl: params.publicBaseUrl,
+    changedBuildIds: params.changedBuildIds,
   });
 
   const upserted: Array<{ id: number; name: string; htmlUrl: string | null }> = [];

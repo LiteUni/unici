@@ -172,4 +172,33 @@ describe("github checks facade", () => {
     expect(requests[0]?.body.head_sha).toBeUndefined();
     expect(upsertedIds.get("bld-0")).toBe(77);
   });
+
+  it("truncates aggregated check-run output.text below GitHub's 65535-char limit", () => {
+    const many = Array.from({ length: 1000 }, (_, idx) =>
+      makeBuild(idx, {
+        system: "x86_64-linux",
+        attrPath: `packages.very-long-attribute-name-${idx}`,
+        drvPath: `/nix/store/${"a".repeat(32)}-very-long-derivation-name-${idx}.drv`,
+      }),
+    );
+    const [payload] = buildCheckRunPayloads({
+      evaluationId: "eval-huge",
+      headSha: "sha-huge",
+      builds: many,
+      publicBaseUrl: "https://ci.example.com",
+    });
+    expect(payload?.output.text?.length).toBeLessThan(65_535);
+    expect(payload?.output.text).toContain("Truncated ");
+    expect(payload?.output.text).toContain("https://ci.example.com/eval/eval-huge");
+
+    // changedBuildIds limits check projection to only the affected build
+    const filtered = buildCheckRunPayloads({
+      evaluationId: "eval-subset",
+      headSha: "sha-subset",
+      builds: [makeBuild(0), makeBuild(1), makeBuild(2)],
+      publicBaseUrl: "https://ci.example.com",
+      changedBuildIds: ["bld-1"],
+    });
+    expect(filtered.map((entry) => entry.external_id)).toEqual(["bld-1"]);
+  });
 });

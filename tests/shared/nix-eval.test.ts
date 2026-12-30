@@ -76,4 +76,49 @@ describe("parseNixEvalJobsOutput", () => {
     expect(parsed.builds[0]?.nixName).toBe("app-2.0");
     expect(parsed.builds[0]?.dependsOnDrvPaths).toEqual([]);
   });
+
+  it("parses nix-actions candidate and scheduled target JSON arrays and rejects incomplete entries", () => {
+    const raw = JSON.stringify([
+      {
+        name: "pkg-a",
+        system: "x86_64-linux",
+        outputPath: "/nix/store/aaa-pkg-a",
+      },
+      {
+        name: "pkg-b",
+        system: "aarch64-darwin",
+        outputPath: "/nix/store/bbb-pkg-b",
+        cacheStatus: "cached",
+      },
+    ]);
+
+    const parsed = parseNixEvalJobsOutput(raw);
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.builds).toEqual([
+      {
+        attrPath: "pkg-a",
+        system: "x86_64-linux",
+        drvPath: "/nix/store/aaa-pkg-a",
+        nixName: "pkg-a",
+        isCached: false,
+        priority: 100,
+        dependsOnDrvPaths: [],
+        outputs: [{ name: "out", outPath: "/nix/store/aaa-pkg-a" }],
+      },
+      {
+        attrPath: "pkg-b",
+        system: "aarch64-darwin",
+        drvPath: "/nix/store/bbb-pkg-b",
+        nixName: "pkg-b",
+        isCached: true,
+        priority: 100,
+        dependsOnDrvPaths: [],
+        outputs: [{ name: "out", outPath: "/nix/store/bbb-pkg-b" }],
+      },
+    ]);
+
+    expect(() =>
+      parseNixEvalJobsOutput(JSON.stringify([{ name: "broken", system: "x86_64-linux" }])),
+    ).toThrow('Invalid nix-eval-jobs entry for "<unknown>"');
+  });
 });

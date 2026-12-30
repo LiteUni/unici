@@ -13,6 +13,7 @@ export const cacheConfigSchema = v.object({
   mainRefs: v.optional(v.array(v.pipe(v.string(), v.minLength(1)))),
   mainCache: v.optional(v.pipe(v.string(), v.minLength(1))),
   prStagingCache: v.optional(v.pipe(v.string(), v.minLength(1))),
+  allowPrStagingWrite: v.optional(v.boolean()),
   tokenSecretEnv: v.optional(v.pipe(v.string(), v.minLength(1))),
   signingAlgorithm: v.optional(v.picklist(["HS256", "RS256"])),
   tokenTtlSec: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1))),
@@ -60,6 +61,7 @@ export interface SpindleConfig {
   privateKeyJwk: string | null;
   admission: SpindleAdmission;
   allowedDids: string[];
+  adminDids: string[];
   jetstreamUrl: string;
   plcDirectoryUrl: string;
 }
@@ -70,6 +72,7 @@ export interface LoadedConfig {
   githubApp: GitHubAppConfig | null;
   webhooks: WebhookConfig;
   oidcIssuer: string;
+  allowedOwners: string[];
   caches: CacheConfig[];
   providers: ProviderConfig[];
   spindle: SpindleConfig;
@@ -87,6 +90,7 @@ export interface ServerRuntimeEnv {
   UNICI_GITHUB_INSTALLATION_ID?: string | undefined;
   UNICI_GITHUB_WEBHOOK_SECRET?: string | undefined;
   UNICI_OIDC_ISSUER?: string | undefined;
+  UNICI_ALLOWED_OWNERS?: string | undefined;
   UNICI_CACHES_JSON?: string | undefined;
   UNICI_PROVIDERS_JSON?: string | undefined;
   UNICI_SPINDLE_ENABLED?: string | undefined;
@@ -95,6 +99,7 @@ export interface ServerRuntimeEnv {
   UNICI_SPINDLE_PRIVATE_KEY_JWK?: string | undefined;
   UNICI_SPINDLE_ADMISSION?: string | undefined;
   UNICI_SPINDLE_ALLOWED_DIDS?: string | undefined;
+  UNICI_SPINDLE_ADMIN_DIDS?: string | undefined;
   UNICI_JETSTREAM_URL?: string | undefined;
   UNICI_PLC_DIRECTORY_URL?: string | undefined;
   UNICI_CLAIM_SECRET?: string | undefined;
@@ -151,6 +156,37 @@ function parseStringList(raw: string | undefined, envName: string): string[] {
     .split(",")
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
+}
+
+function parseAllowedOwners(raw: string | undefined): string[] {
+  const trimmed = optionalTrimmed(raw);
+  if (trimmed === null) {
+    return [];
+  }
+  const entries = trimmed.startsWith("[")
+    ? parseJsonWithSchema(trimmed, stringArraySchema, "UNICI_ALLOWED_OWNERS", [])
+    : trimmed.split(",");
+  const owners = new Set<string>();
+  for (const entry of entries) {
+    const normalized = entry.trim().toLowerCase();
+    if (
+      normalized.length === 0 ||
+      normalized === "." ||
+      normalized === ".." ||
+      normalized.includes("/") ||
+      normalized.includes("\\")
+    ) {
+      throw new Error(`Invalid owner in UNICI_ALLOWED_OWNERS: ${entry}`);
+    }
+    for (let i = 0; i < normalized.length; i += 1) {
+      const code = normalized.charCodeAt(i);
+      if (code <= 0x20 || code === 0x7f) {
+        throw new Error(`Invalid owner in UNICI_ALLOWED_OWNERS: ${entry}`);
+      }
+    }
+    owners.add(normalized);
+  }
+  return [...owners];
 }
 
 function parseDatabaseConfig(env: ServerRuntimeEnv): DatabaseConfig {
@@ -261,6 +297,7 @@ export function loadServerConfig(env: ServerRuntimeEnv): LoadedConfig {
       githubSecret: optionalTrimmed(env.UNICI_GITHUB_WEBHOOK_SECRET),
     },
     oidcIssuer,
+    allowedOwners: parseAllowedOwners(env.UNICI_ALLOWED_OWNERS),
     caches: parseJsonWithSchema(env.UNICI_CACHES_JSON, cachesArraySchema, "UNICI_CACHES_JSON", []),
     providers: parseJsonWithSchema(
       env.UNICI_PROVIDERS_JSON,
@@ -275,6 +312,7 @@ export function loadServerConfig(env: ServerRuntimeEnv): LoadedConfig {
       privateKeyJwk: optionalTrimmed(env.UNICI_SPINDLE_PRIVATE_KEY_JWK),
       admission: admissionParsed.output,
       allowedDids: parseStringList(env.UNICI_SPINDLE_ALLOWED_DIDS, "UNICI_SPINDLE_ALLOWED_DIDS"),
+      adminDids: parseStringList(env.UNICI_SPINDLE_ADMIN_DIDS, "UNICI_SPINDLE_ADMIN_DIDS"),
       jetstreamUrl: optionalTrimmed(env.UNICI_JETSTREAM_URL) ?? defaultJetstreamUrl,
       plcDirectoryUrl: normalizeUrl(
         optionalTrimmed(env.UNICI_PLC_DIRECTORY_URL) ?? "https://plc.directory",

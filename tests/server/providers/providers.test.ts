@@ -184,7 +184,7 @@ describe("cloud compute providers", () => {
 
     const result = await provider.dispatch(sampleRequest);
     expect(result.externalRunId).toBe("cm-b-1");
-    expect(calls[0]?.url).toBe("https://codemagic.io/api/v3/apps/app-42/builds");
+    expect(calls[0]?.url).toBe("https://api.codemagic.io/api/v3/apps/app-42/builds");
     expect(calls[0]?.token).toBe("cm-tok");
     const body = JSON.parse(calls[0]?.body ?? "{}") as {
       environment: { variables: Record<string, string> };
@@ -196,13 +196,13 @@ describe("cloud compute providers", () => {
     ]);
 
     await provider.cancel("cm-b-1");
-    expect(calls[1]?.url).toBe("https://codemagic.io/api/v3/builds/cm-b-1/cancel");
+    expect(calls[1]?.url).toBe("https://api.codemagic.io/api/v3/builds/cm-b-1/cancel");
   });
 
-  it("dispatches CNB inline YAML with tiered CPU sizing and stops by sn", async () => {
+  it("dispatches CNB inline YAML with tiered CPU sizing, arm64 tags, no inline claim token, and stops by sn", async () => {
     const linuxReq: ProviderDispatchRequest = {
       ...sampleRequest,
-      system: "x86_64-linux",
+      system: "aarch64-linux",
       requiredMemoryMb: 20_000,
     };
     const preview = buildCnbInlineYaml(linuxReq, {
@@ -212,6 +212,8 @@ describe("cloud compute providers", () => {
     });
     expect(preview.event).toBe("api_trigger_lg");
     expect(preview.cpus).toBe(16);
+    expect(preview.yaml).toContain("cnb:arch:arm64:v8");
+    expect(preview.yaml).not.toContain("UNICI_CLAIM_TOKEN");
 
     const urls: string[] = [];
     const provider = createProviderFromConfig(

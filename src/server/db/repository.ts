@@ -29,6 +29,7 @@ interface ProjectRow {
   default_branch: string;
   visibility: Visibility;
   enabled: number;
+  knot_did: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -188,6 +189,7 @@ export interface UpsertProjectInput {
   defaultBranch?: string;
   visibility?: Visibility;
   enabled?: boolean;
+  knotDid?: string | null;
 }
 
 export interface UpsertJobsetInput {
@@ -317,6 +319,7 @@ function mapProject(row: ProjectRow): Project {
     defaultBranch: row.default_branch,
     visibility: row.visibility,
     enabled: row.enabled === 1,
+    knotDid: row.knot_did,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -474,8 +477,8 @@ export async function upsertProject(db: SqlDatabase, input: UpsertProjectInput):
   const id = input.id ?? crypto.randomUUID();
   await db.run(
     `INSERT INTO projects (
-      id, slug, display_name, description, forge, repo_url, default_branch, visibility, enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, slug, display_name, description, forge, repo_url, default_branch, visibility, enabled, knot_did, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(slug) DO UPDATE SET
       display_name = excluded.display_name,
       description = excluded.description,
@@ -484,6 +487,7 @@ export async function upsertProject(db: SqlDatabase, input: UpsertProjectInput):
       default_branch = excluded.default_branch,
       visibility = excluded.visibility,
       enabled = excluded.enabled,
+      knot_did = COALESCE(excluded.knot_did, projects.knot_did),
       updated_at = excluded.updated_at`,
     [
       id,
@@ -495,6 +499,7 @@ export async function upsertProject(db: SqlDatabase, input: UpsertProjectInput):
       input.defaultBranch ?? "main",
       input.visibility ?? "public",
       (input.enabled ?? true) ? 1 : 0,
+      input.knotDid ?? null,
       now,
       now,
     ],
@@ -777,7 +782,8 @@ export async function upsertBuildPlan(
     }
   }
 
-  const statements: SqlStatement[] = [];
+  const maxBatchStatements = 200;
+  let pendingBatch: SqlStatement[] = [];
   for (const group of groupedByDrv.values()) {
     const existing = existingByDrv.get(group.drvPath);
     const deps = [...group.dependsOnDrvPaths];
@@ -807,8 +813,9 @@ export async function upsertBuildPlan(
     const buildId = existing?.id ?? crypto.randomUUID();
     const finishedAt =
       status === "cached" || status === "dependency_failed" ? (existing?.finished_at ?? now) : null;
+    const groupStatements: SqlStatement[] = [];
 
-    statements.push({
+    groupStatements.push({
       sql: `INSERT INTO builds (
         id, evaluation_id, project_id, jobset_id, attr_path, system, drv_path, nix_name,
         status, trust_tier, priority, is_cached, depends_on_drv_paths, created_at, updated_at, finished_at
@@ -817,7 +824,7 @@ export async function upsertBuildPlan(
         attr_path = excluded.attr_path,
         system = excluded.system,
         nix_name = excluded.nix_name,
-        status = excluded.status,
+        status = CASE WHEN builds.status IN ('blocked', 'queued') THEN excluded.status ELSE builds.status END,
         priority = excluded.priority,
         is_cached = excluded.is_cached,
         depends_on_drv_paths = excluded.depends_on_drv_paths,
@@ -844,7 +851,7 @@ export async function upsertBuildPlan(
     });
 
     for (const output of group.outputs.values()) {
-      statements.push({
+      groupStatements.push({
         sql: `INSERT INTO build_outputs (id, build_id, name, out_path, nar_hash, nar_size)
           VALUES (?, ?, ?, ?, ?, ?)
           ON CONFLICT(build_id, name) DO UPDATE SET
@@ -861,9 +868,20 @@ export async function upsertBuildPlan(
         ],
       });
     }
+
+    if (
+      pendingBatch.length > 0 &&
+      pendingBatch.length + groupStatements.length > maxBatchStatements
+    ) {
+      await db.batch(pendingBatch);
+      pendingBatch = [];
+    }
+    pendingBatch.push(...groupStatements);
   }
 
-  await db.batch(statements);
+  if (pendingBatch.length > 0) {
+    await db.batch(pendingBatch);
+  }
   return listBuildsForEvaluation(db, params.evaluationId);
 }
 
@@ -932,23 +950,27 @@ export async function onBuildTerminal(
     throw new Error(`Build not found: ${params.buildId}`);
   }
 
-  await db.run("UPDATE builds SET status = ?, updated_at = ?, finished_at = ? WHERE id = ?", [
-    params.status,
-    now,
-    now,
-    params.buildId,
-  ]);
+  const updateTarget = await db.run(
+    `UPDATE builds
+     SET status = ?, updated_at = ?, finished_at = ?
+     WHERE id = ? AND status NOT IN ('cached', 'succeeded', 'failed_build', 'dependency_failed', 'aborted_infra', 'cancelled')`,
+    [params.status, now, now, params.buildId],
+  );
+  // Reconcile dependents even when target was already terminal so a failed propagation batch retries cleanly
+  const effectiveTargetStatus = updateTarget.changes === 1 ? params.status : target.status;
+  if (!terminalStatusSet.has(effectiveTargetStatus)) {
+    return { unblockedBuildIds: [], dependencyFailedBuildIds: [] };
+  }
 
   const evalBuilds = await db.all<BuildRow>("SELECT * FROM builds WHERE evaluation_id = ?", [
     target.evaluation_id,
   ]);
   const statusByDrv = new Map<string, BuildStatus>();
   for (const row of evalBuilds) {
-    statusByDrv.set(row.drv_path, row.id === params.buildId ? params.status : row.status);
+    statusByDrv.set(row.drv_path, row.id === params.buildId ? effectiveTargetStatus : row.status);
   }
 
-  const unblockedBuildIds: string[] = [];
-  const dependencyFailedBuildIds: string[] = [];
+  const pendingTransitions: Array<{ id: string; kind: "queued" | "dependency_failed" }> = [];
   const statements: SqlStatement[] = [];
 
   // Iterate until fixed point so cascading dependency_failed statuses propagate across the full DAG
@@ -967,9 +989,9 @@ export async function onBuildTerminal(
       const anyFailed = deps.some((dep) => isBlockingFailureStatus(statusByDrv.get(dep)));
       if (anyFailed) {
         statusByDrv.set(row.drv_path, "dependency_failed");
-        dependencyFailedBuildIds.push(row.id);
+        pendingTransitions.push({ id: row.id, kind: "dependency_failed" });
         statements.push({
-          sql: "UPDATE builds SET status = 'dependency_failed', updated_at = ?, finished_at = ? WHERE id = ?",
+          sql: "UPDATE builds SET status = 'dependency_failed', updated_at = ?, finished_at = ? WHERE id = ? AND status IN ('blocked', 'queued')",
           params: [now, now, row.id],
         });
         changed = true;
@@ -982,9 +1004,9 @@ export async function onBuildTerminal(
         });
         if (allSatisfied) {
           statusByDrv.set(row.drv_path, "queued");
-          unblockedBuildIds.push(row.id);
+          pendingTransitions.push({ id: row.id, kind: "queued" });
           statements.push({
-            sql: "UPDATE builds SET status = 'queued', updated_at = ? WHERE id = ?",
+            sql: "UPDATE builds SET status = 'queued', updated_at = ? WHERE id = ? AND status = 'blocked'",
             params: [now, row.id],
           });
           changed = true;
@@ -993,49 +1015,89 @@ export async function onBuildTerminal(
     }
   }
 
+  const unblockedBuildIds: string[] = [];
+  const dependencyFailedBuildIds: string[] = [];
   if (statements.length > 0) {
-    await db.batch(statements);
+    const results = await db.batch(statements);
+    for (let i = 0; i < pendingTransitions.length; i += 1) {
+      if ((results[i]?.changes ?? 0) === 1) {
+        const transition = pendingTransitions[i]!;
+        if (transition.kind === "queued") {
+          unblockedBuildIds.push(transition.id);
+        } else {
+          dependencyFailedBuildIds.push(transition.id);
+        }
+      }
+    }
   }
   return { unblockedBuildIds, dependencyFailedBuildIds };
 }
 
+export async function releaseFailedBuildClaim(
+  db: SqlDatabase,
+  buildId: string,
+  nowMs = Date.now(),
+): Promise<boolean> {
+  const result = await db.run(
+    `UPDATE builds
+     SET status = 'queued', current_attempt_id = NULL, updated_at = ?
+     WHERE id = ?
+       AND status = 'running'
+       AND NOT EXISTS (
+         SELECT 1 FROM attempts a
+         WHERE a.build_id = builds.id AND a.status IN ('dispatched', 'running')
+       )`,
+    [nowMs, buildId],
+  );
+  return result.changes === 1;
+}
+
 export async function createAttempt(db: SqlDatabase, input: CreateAttemptInput): Promise<Attempt> {
   const now = Date.now();
-  const maxRow = await db.first<{ max_no: number | null }>(
-    "SELECT MAX(attempt_no) AS max_no FROM attempts WHERE build_id = ?",
-    [input.buildId],
-  );
-  const attemptNo = (maxRow?.max_no ?? 0) + 1;
-  const id = input.id ?? crypto.randomUUID();
-  await db.batch([
-    {
-      sql: `INSERT INTO attempts (
-        id, build_id, attempt_no, provider_id, runner_name, external_run_id,
-        status, memory_mb_hint, disk_gb_hint, started_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'dispatched', ?, ?, ?, ?)`,
-      params: [
-        id,
-        input.buildId,
-        attemptNo,
-        input.providerId ?? null,
-        input.runnerName ?? null,
-        input.externalRunId ?? null,
-        input.memoryMbHint ?? null,
-        input.diskGbHint ?? null,
-        now,
-        now,
-      ],
-    },
-    {
-      sql: "UPDATE builds SET current_attempt_id = ?, updated_at = ? WHERE id = ?",
-      params: [id, now, input.buildId],
-    },
-  ]);
-  const row = await db.first<AttemptRow>("SELECT * FROM attempts WHERE id = ?", [id]);
-  if (!row) {
-    throw new Error(`Attempt missing after insert: ${id}`);
+  const baseId = input.id;
+  for (let retry = 0; retry < 5; retry += 1) {
+    const id = retry === 0 && baseId ? baseId : crypto.randomUUID();
+    try {
+      // Compute attempt_no inside the INSERT statement so concurrent callers cannot collide on a stale MAX read
+      await db.batch([
+        {
+          sql: `INSERT INTO attempts (
+            id, build_id, attempt_no, provider_id, runner_name, external_run_id,
+            status, memory_mb_hint, disk_gb_hint, started_at, created_at
+          ) SELECT ?, ?, COALESCE(MAX(attempt_no), 0) + 1, ?, ?, ?, 'dispatched', ?, ?, ?, ?
+          FROM attempts WHERE build_id = ?`,
+          params: [
+            id,
+            input.buildId,
+            input.providerId ?? null,
+            input.runnerName ?? null,
+            input.externalRunId ?? null,
+            input.memoryMbHint ?? null,
+            input.diskGbHint ?? null,
+            now,
+            now,
+            input.buildId,
+          ],
+        },
+        {
+          sql: "UPDATE builds SET current_attempt_id = ?, updated_at = ? WHERE id = ?",
+          params: [id, now, input.buildId],
+        },
+      ]);
+      const row = await db.first<AttemptRow>("SELECT * FROM attempts WHERE id = ?", [id]);
+      if (!row) {
+        throw new Error(`Attempt missing after insert: ${id}`);
+      }
+      return mapAttempt(row);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (retry < 4 && message.includes("UNIQUE constraint failed")) {
+        continue;
+      }
+      throw error;
+    }
   }
-  return mapAttempt(row);
+  throw new Error(`Failed to allocate attempt_no for build ${input.buildId}`);
 }
 
 export async function recordAttemptHeartbeat(

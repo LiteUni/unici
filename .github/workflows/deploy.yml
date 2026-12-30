@@ -2,6 +2,12 @@ name: Deploy
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Git ref to deploy"
+        required: false
+        type: string
+        default: master
   push:
     branches: [master]
 
@@ -9,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: deploy-${{ github.ref }}
+  group: unici-deploy
   cancel-in-progress: false
 
 jobs:
@@ -17,23 +23,196 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || vars.UNICI_DEPLOY == 'true'
     runs-on: ubuntu-latest
     env:
+      # cf CLI reads CF_SEND_TELEMETRY instead of wrangler telemetry config
+      CF_SEND_TELEMETRY: "false"
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      UNICI_WORKER_NAME: ${{ vars.UNICI_WORKER_NAME || 'unici' }}
-      UNICI_D1_NAME: ${{ vars.UNICI_D1_NAME || 'unici' }}
-      UNICI_D1_DATABASE_ID: ${{ vars.UNICI_D1_DATABASE_ID }}
-      UNICI_CRON_SCHEDULE: ${{ vars.UNICI_CRON_SCHEDULE || '* * * * *' }}
-      LIBSQL_URL: ${{ vars.LIBSQL_URL }}
+      UNICI_WORKER_NAME: ${{ secrets.UNICI_WORKER_NAME || vars.UNICI_WORKER_NAME || 'unici' }}
+      UNICI_CUSTOM_DOMAIN: ${{ secrets.UNICI_CUSTOM_DOMAIN || vars.UNICI_CUSTOM_DOMAIN }}
+      UNICI_D1_NAME: ${{ secrets.UNICI_D1_NAME || vars.UNICI_D1_NAME || 'unici' }}
+      UNICI_D1_DATABASE_ID: ${{ secrets.UNICI_D1_DATABASE_ID || vars.UNICI_D1_DATABASE_ID }}
+      UNICI_CRON_SCHEDULE: ${{ secrets.UNICI_CRON_SCHEDULE || vars.UNICI_CRON_SCHEDULE || '* * * * *' }}
+      LIBSQL_URL: ${{ secrets.LIBSQL_URL || vars.LIBSQL_URL }}
+      LIBSQL_AUTH_TOKEN: ${{ secrets.LIBSQL_AUTH_TOKEN }}
+      UNICI_PUBLIC_BASE_URL: ${{ secrets.UNICI_PUBLIC_BASE_URL || vars.UNICI_PUBLIC_BASE_URL }}
+      UNICI_ALLOWED_OWNERS: ${{ secrets.UNICI_ALLOWED_OWNERS || vars.UNICI_ALLOWED_OWNERS }}
+      UNICI_OIDC_ISSUER: ${{ secrets.UNICI_OIDC_ISSUER || vars.UNICI_OIDC_ISSUER }}
+      UNICI_CLAIM_SECRET: ${{ secrets.UNICI_CLAIM_SECRET }}
+      UNICI_GITHUB_WEBHOOK_SECRET: ${{ secrets.UNICI_GITHUB_WEBHOOK_SECRET }}
+      UNICI_GITHUB_APP_ID: ${{ secrets.UNICI_GITHUB_APP_ID || vars.UNICI_GITHUB_APP_ID }}
+      UNICI_GITHUB_APP_PRIVATE_KEY: ${{ secrets.UNICI_GITHUB_APP_PRIVATE_KEY }}
+      UNICI_GITHUB_INSTALLATION_ID: ${{ secrets.UNICI_GITHUB_INSTALLATION_ID || vars.UNICI_GITHUB_INSTALLATION_ID }}
+      UNICI_CACHES_JSON: ${{ secrets.UNICI_CACHES_JSON || vars.UNICI_CACHES_JSON }}
+      UNICI_PROVIDERS_JSON: ${{ secrets.UNICI_PROVIDERS_JSON || vars.UNICI_PROVIDERS_JSON }}
+      UNICI_SPINDLE_ENABLED: ${{ secrets.UNICI_SPINDLE_ENABLED || vars.UNICI_SPINDLE_ENABLED }}
+      UNICI_SPINDLE_HOSTNAME: ${{ secrets.UNICI_SPINDLE_HOSTNAME || vars.UNICI_SPINDLE_HOSTNAME }}
+      UNICI_SPINDLE_DID: ${{ secrets.UNICI_SPINDLE_DID || vars.UNICI_SPINDLE_DID }}
+      UNICI_SPINDLE_PRIVATE_KEY_JWK: ${{ secrets.UNICI_SPINDLE_PRIVATE_KEY_JWK }}
+      UNICI_SPINDLE_ADMISSION: ${{ secrets.UNICI_SPINDLE_ADMISSION || vars.UNICI_SPINDLE_ADMISSION }}
+      UNICI_SPINDLE_ALLOWED_DIDS: ${{ secrets.UNICI_SPINDLE_ALLOWED_DIDS || vars.UNICI_SPINDLE_ALLOWED_DIDS }}
+      UNICI_SPINDLE_ADMIN_DIDS: ${{ secrets.UNICI_SPINDLE_ADMIN_DIDS || vars.UNICI_SPINDLE_ADMIN_DIDS }}
+      UNICI_JETSTREAM_URL: ${{ secrets.UNICI_JETSTREAM_URL || vars.UNICI_JETSTREAM_URL }}
+      UNICI_PLC_DIRECTORY_URL: ${{ secrets.UNICI_PLC_DIRECTORY_URL || vars.UNICI_PLC_DIRECTORY_URL }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - name: Check Credentials
+        run: |
+          for var in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID UNICI_PUBLIC_BASE_URL UNICI_ALLOWED_OWNERS; do
+            if [ -z "${!var}" ]; then
+              echo "::error::$var cannot be empty."
+              exit 1
+            fi
+          done
+
+          if [ -n "$LIBSQL_URL" ] && [ -n "$UNICI_D1_DATABASE_ID" ]; then
+            echo "::error::Configure either LIBSQL_URL or UNICI_D1_DATABASE_ID, not both."
+            exit 1
+          fi
+
+          if [ -z "$LIBSQL_URL" ] && [ -z "$UNICI_D1_DATABASE_ID" ]; then
+            echo "::error::Set either LIBSQL_URL or UNICI_D1_DATABASE_ID."
+            exit 1
+          fi
+
+          if ! grep -qE '^https://[^/@?#[:space:]]+$' <<< "$UNICI_PUBLIC_BASE_URL"; then
+            echo "::error::UNICI_PUBLIC_BASE_URL must be an https:// origin URL without a path, credentials, query, or fragment (e.g. https://ci.example.com)."
+            exit 1
+          fi
+
+          if [[ "$UNICI_ALLOWED_OWNERS" == \[* ]]; then
+            if ! jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and (gsub("^\\s+|\\s+$"; "") | length > 0) and (contains("/") | not) and (test("\\s") | not))' <<< "$UNICI_ALLOWED_OWNERS" > /dev/null 2>&1; then
+              echo "::error::UNICI_ALLOWED_OWNERS JSON array must contain non-empty owner names without slashes or whitespace."
+              exit 1
+            fi
+          else
+            IFS=',' read -ra owners <<< "$UNICI_ALLOWED_OWNERS"
+            owner_count=0
+            for raw_owner in "${owners[@]}"; do
+              owner="${raw_owner#"${raw_owner%%[![:space:]]*}"}"
+              owner="${owner%"${owner##*[![:space:]]}"}"
+              if [ -z "$owner" ] || [[ "$owner" == */* ]] || [[ "$owner" =~ [[:space:]] ]]; then
+                echo "::error::UNICI_ALLOWED_OWNERS entries must be non-empty owner names without slashes or whitespace."
+                exit 1
+              fi
+              owner_count=$((owner_count + 1))
+            done
+            if [ "$owner_count" -eq 0 ]; then
+              echo "::error::UNICI_ALLOWED_OWNERS must contain at least one owner."
+              exit 1
+            fi
+          fi
+
+          if [ -n "$UNICI_CUSTOM_DOMAIN" ]; then
+            IFS=',' read -ra domains <<< "$UNICI_CUSTOM_DOMAIN"
+            for raw_domain in "${domains[@]}"; do
+              domain="${raw_domain#"${raw_domain%%[![:space:]]*}"}"
+              domain="${domain%"${domain##*[![:space:]]}"}"
+              [ -z "$domain" ] && continue
+              if ! grep -qE '^[A-Za-z0-9.-]+$' <<< "$domain"; then
+                echo "::error::UNICI_CUSTOM_DOMAIN entries must be bare hostnames (e.g. ci.example.com)."
+                exit 1
+              fi
+              echo "::add-mask::$domain"
+            done
+          else
+            echo "::warning::UNICI_CUSTOM_DOMAIN is not set; ensure UNICI_PUBLIC_BASE_URL matches the deployed URL."
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v7
         with:
-          node-version: 24
+          ref: ${{ inputs.version || github.ref }}
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm run build
-      - name: Apply D1 migrations
-        if: env.LIBSQL_URL == ''
-        run: pnpm run db:migrate
-      - run: pnpm run deploy
+
+      - name: Install Deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Apply Migrations
+        run: |
+          if [ -n "$LIBSQL_URL" ]; then
+            node src/cli/index.ts migrate
+          else
+            pnpm exec cf d1 migrations apply "$UNICI_D1_DATABASE_ID"
+          fi
+
+      - name: Deploy
+        id: deploy
+        run: |
+          SECRETS_FILE="$RUNNER_TEMP/unici-secrets.json"
+          OPTIONAL_SECRETS=(UNICI_CLAIM_SECRET UNICI_GITHUB_WEBHOOK_SECRET UNICI_GITHUB_APP_PRIVATE_KEY)
+          if [ -n "$LIBSQL_URL" ]; then
+            OPTIONAL_SECRETS=(LIBSQL_AUTH_TOKEN "${OPTIONAL_SECRETS[@]}")
+          fi
+
+          for secret in "${OPTIONAL_SECRETS[@]}"; do
+            if [ -z "${!secret}" ]; then
+              echo "::warning::$secret is not set, skipping."
+            fi
+          done
+
+          jq -n '
+            [
+              "LIBSQL_URL",
+              "LIBSQL_AUTH_TOKEN",
+              "UNICI_PUBLIC_BASE_URL",
+              "UNICI_ALLOWED_OWNERS",
+              "UNICI_OIDC_ISSUER",
+              "UNICI_CLAIM_SECRET",
+              "UNICI_GITHUB_WEBHOOK_SECRET",
+              "UNICI_GITHUB_APP_ID",
+              "UNICI_GITHUB_APP_PRIVATE_KEY",
+              "UNICI_GITHUB_INSTALLATION_ID",
+              "UNICI_CACHES_JSON",
+              "UNICI_PROVIDERS_JSON",
+              "UNICI_SPINDLE_ENABLED",
+              "UNICI_SPINDLE_HOSTNAME",
+              "UNICI_SPINDLE_DID",
+              "UNICI_SPINDLE_PRIVATE_KEY_JWK",
+              "UNICI_SPINDLE_ADMISSION",
+              "UNICI_SPINDLE_ALLOWED_DIDS",
+              "UNICI_SPINDLE_ADMIN_DIDS",
+              "UNICI_JETSTREAM_URL",
+              "UNICI_PLC_DIRECTORY_URL"
+            ]
+            | reduce .[] as $k ({}; if (env[$k] // "") != "" then . + {($k): env[$k]} else . end)
+          ' > "$SECRETS_FILE"
+
+          set +e
+          DEPLOY_LOG="$RUNNER_TEMP/deploy.log"
+          NO_COLOR=1 pnpm exec cf deploy --force --secrets-file "$SECRETS_FILE" > "$DEPLOY_LOG" 2>&1
+          DEPLOY_EXIT_CODE=$?
+          rm -f "$SECRETS_FILE"
+          set -e
+
+          # cf truncates >40-char binding values with "...", which breaks GitHub Actions exact-string secret masking
+          sed -E \
+            -e 's#(https://)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.workers\.dev#(***)#g' \
+            -e 's#(env\.(LIBSQL_URL|LIBSQL_AUTH_TOKEN|UNICI_PUBLIC_BASE_URL|UNICI_ALLOWED_OWNERS|UNICI_CLAIM_SECRET|UNICI_GITHUB_WEBHOOK_SECRET|UNICI_GITHUB_APP_PRIVATE_KEY|UNICI_CACHES_JSON|UNICI_PROVIDERS_JSON|UNICI_SPINDLE_PRIVATE_KEY_JWK|UNICI_SPINDLE_ALLOWED_DIDS|UNICI_SPINDLE_ADMIN_DIDS))[[:space:]]+\(".*"\)#\1 ("***")#g' \
+            "$DEPLOY_LOG"
+
+          WORKER_HOST=$(grep -oE '[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.workers\.dev' "$DEPLOY_LOG" | head -n 1 || true)
+          rm -f "$DEPLOY_LOG"
+
+          if [ $DEPLOY_EXIT_CODE -ne 0 ]; then
+            echo "::error::cf deploy failed"
+            exit 1
+          fi
+
+          WORKER_URL="${WORKER_HOST:+https://$WORKER_HOST}"
+
+          if [ -n "$WORKER_HOST" ]; then
+            echo "::add-mask::$WORKER_HOST"
+            echo "::add-mask::$WORKER_URL"
+          fi
+
+          echo "worker_url=$WORKER_URL" >> "$GITHUB_OUTPUT"

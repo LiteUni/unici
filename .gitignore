@@ -3,8 +3,7 @@ devenv.local.nix
 devenv.local.yaml
 node_modules
 .cloudflare
-dist
-action/dist
+/dist
 .env
 .env.local
 *.db

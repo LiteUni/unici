@@ -18,6 +18,7 @@ import {
   upsertProject,
 } from "../../db/repository.ts";
 import type { LogStreamHub, LogStreamUpgradeHandler } from "../../do/log-stream.ts";
+import { readBoundedJsonBody } from "../../http/body.ts";
 import type {
   EvalBinding,
   Evaluation,
@@ -108,6 +109,7 @@ export interface SpindleDeps {
     evaluation: Evaluation;
     project: Project;
     cancelledBuildIds: string[];
+    activeAttempts?: Array<{ buildId: string; providerId: string; externalRunId: string }>;
     reason?: string;
     callerDid: string;
   }) => Promise<void>;
@@ -147,9 +149,13 @@ interface ProjectLookupRow {
   default_branch: string;
   visibility: Project["visibility"];
   enabled: number;
+  knot_did: string | null;
   created_at: number;
   updated_at: number;
 }
+
+const maxSpindleJsonBytes = 256 * 1024;
+const maxVisibilityScanPages = 5;
 
 const defaultQueryLimit = 20;
 const maxQueryLimit = 100;
@@ -246,6 +252,50 @@ async function listEvalBindingsBatch(
   return result;
 }
 
+async function loadActiveCancellationTargets(
+  db: SqlDatabase,
+  evaluationId: string,
+): Promise<{
+  cancelledBuildIds: string[];
+  activeAttempts: Array<{ buildId: string; providerId: string; externalRunId: string }>;
+}> {
+  const [buildRows, attemptRows] = await Promise.all([
+    db.all<{ id: string }>(
+      "SELECT id FROM builds WHERE evaluation_id = ? AND status IN ('blocked', 'queued', 'running')",
+      [evaluationId],
+    ),
+    db.all<{ build_id: string; provider_id: string; external_run_id: string }>(
+      `SELECT a.build_id, a.provider_id, a.external_run_id
+       FROM attempts a
+       JOIN builds b ON b.id = a.build_id
+       WHERE b.evaluation_id = ?
+         AND b.status IN ('blocked', 'queued', 'running')
+         AND a.status IN ('dispatched', 'running')
+         AND a.provider_id IS NOT NULL
+         AND a.external_run_id IS NOT NULL
+       ORDER BY a.attempt_no DESC`,
+      [evaluationId],
+    ),
+  ]);
+  const seenBuilds = new Set<string>();
+  const activeAttempts: Array<{ buildId: string; providerId: string; externalRunId: string }> = [];
+  for (const row of attemptRows) {
+    if (seenBuilds.has(row.build_id)) {
+      continue;
+    }
+    seenBuilds.add(row.build_id);
+    activeAttempts.push({
+      buildId: row.build_id,
+      providerId: row.provider_id,
+      externalRunId: row.external_run_id,
+    });
+  }
+  return {
+    cancelledBuildIds: buildRows.map((row) => row.id),
+    activeAttempts,
+  };
+}
+
 async function cancelActivePipelineRecords(
   db: SqlDatabase,
   evaluationId: string,
@@ -296,6 +346,7 @@ function mapProjectRow(row: ProjectLookupRow): Project {
     defaultBranch: row.default_branch,
     visibility: row.visibility,
     enabled: row.enabled === 1,
+    knotDid: row.knot_did,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -436,17 +487,23 @@ async function findEvaluationWithProject(
 async function parseJsonBody<T>(
   request: Request,
   schema: v.BaseSchema<unknown, T, v.BaseIssue<unknown>>,
-): Promise<{ ok: true; data: T } | { ok: false; error: string; message: string }> {
-  let raw: unknown;
-  try {
-    raw = await request.json();
-  } catch {
-    return { ok: false, error: "InvalidJson", message: "Request body must be valid JSON" };
+): Promise<
+  { ok: true; data: T } | { ok: false; status: 400 | 413; error: string; message: string }
+> {
+  const bodyResult = await readBoundedJsonBody(request, maxSpindleJsonBytes);
+  if (!bodyResult.ok) {
+    return {
+      ok: false,
+      status: bodyResult.status,
+      error: bodyResult.status === 413 ? "PayloadTooLarge" : "InvalidJson",
+      message: bodyResult.error,
+    };
   }
-  const parsed = v.safeParse(schema, raw);
+  const parsed = v.safeParse(schema, bodyResult.value);
   if (!parsed.success) {
     return {
       ok: false,
+      status: 400,
       error: "InvalidRequest",
       message: parsed.issues[0]?.message ?? "Request validation failed",
     };
@@ -511,8 +568,8 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     return {
       did: repoDid,
       name: repoName,
-      knot,
-      knotDid: normalizeKnotDid(knot),
+      knot: project.knotDid ?? knot,
+      knotDid: project.knotDid ?? normalizeKnotDid(knot),
       defaultBranch: project.defaultBranch,
       project,
     };
@@ -596,7 +653,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     }
     const body = await parseJsonBody(c.req.raw, spindleNotifyEventSchema);
     if (!body.ok) {
-      return c.json({ error: body.error, message: body.message }, 400);
+      return c.json({ error: body.error, message: body.message }, body.status);
     }
     const event = body.data;
     const repoDid = event.repo?.did ?? event.did;
@@ -700,7 +757,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     }
     const body = await parseJsonBody(c.req.raw, spindleDeclareRepoSchema);
     if (!body.ok) {
-      return c.json({ error: body.error, message: body.message }, 400);
+      return c.json({ error: body.error, message: body.message }, body.status);
     }
     const declaration = body.data;
     const validKnot = validateKnotHostOrDid(declaration.knot);
@@ -726,12 +783,14 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     }
 
     const slug = buildTangledProjectSlug(declaration.did, declaration.name);
+    const knotDid = normalizeKnotDid(validKnot);
     const project = await upsertProject(deps.db, {
       slug,
       displayName: declaration.name,
       forge: "tangled",
       repoUrl: deriveKnotRepoUrl(validKnot, declaration.did, declaration.name),
       defaultBranch: declaration.defaultBranch ?? "main",
+      knotDid,
     });
     await upsertJobset(deps.db, {
       projectId: project.id,
@@ -742,7 +801,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       did: declaration.did,
       name: declaration.name,
       knot: validKnot,
-      knotDid: normalizeKnotDid(validKnot),
+      knotDid,
       defaultBranch: declaration.defaultBranch ?? "main",
       project,
     });
@@ -793,7 +852,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     }
     const body = await parseJsonBody(c.req.raw, spindleTriggerPipelineSchema);
     if (!body.ok) {
-      return c.json({ error: body.error, message: body.message }, 400);
+      return c.json({ error: body.error, message: body.message }, body.status);
     }
     const payload = body.data;
     const repo = await resolveRepoRegistration(payload.repo.did, payload.repo.name);
@@ -982,77 +1041,112 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     }
     const triggers = collectMultiParam(c.req.query("triggers"), c.req.queries("triggers"));
 
-    const conditions: string[] = [];
-    const params: Array<string | number> = [];
+    const baseConditions: string[] = [];
+    const baseParams: Array<string | number> = [];
     if (projectFilterId !== null) {
-      conditions.push("e.project_id = ?");
-      params.push(projectFilterId);
+      baseConditions.push("e.project_id = ?");
+      baseParams.push(projectFilterId);
     } else if (!authenticatedDid) {
-      conditions.push("p.visibility = 'public'");
+      baseConditions.push("p.visibility = 'public'");
     }
     if (commits.length > 0) {
-      conditions.push(`e.commit_sha IN (${commits.map(() => "?").join(", ")})`);
-      params.push(...commits);
-    }
-    if (cursorFilter !== null) {
-      conditions.push("(e.created_at < ? OR (e.created_at = ? AND e.id < ?))");
-      params.push(cursorFilter.createdAt, cursorFilter.createdAt, cursorFilter.id);
+      baseConditions.push(`e.commit_sha IN (${commits.map(() => "?").join(", ")})`);
+      baseParams.push(...commits);
     }
     const triggerCondition = buildTriggerSqlCondition(triggers);
     if (triggerCondition !== null) {
-      conditions.push(triggerCondition);
+      baseConditions.push(triggerCondition);
     }
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-    const rows = await deps.db.all<
-      EvaluationLookupRow & {
-        project_slug: string;
-        repo_url: string;
-        visibility: Project["visibility"];
-      }
-    >(
-      `SELECT e.*, p.slug AS project_slug, p.repo_url AS repo_url, p.visibility AS visibility
-       FROM evaluations e
-       JOIN projects p ON p.id = e.project_id
-       ${whereClause}
-       ORDER BY e.created_at DESC, e.id DESC
-       LIMIT ?`,
-      [...params, limit + 1],
-    );
 
-    const visibleRows: typeof rows = [];
+    type PipelineQueryRow = EvaluationLookupRow & {
+      project_slug: string;
+      repo_url: string;
+      visibility: Project["visibility"];
+    };
+    const fetchPage = async (cursor: { createdAt: number; id: string } | null) => {
+      const conditions = [...baseConditions];
+      const params = [...baseParams];
+      if (cursor !== null) {
+        conditions.push("(e.created_at < ? OR (e.created_at = ? AND e.id < ?))");
+        params.push(cursor.createdAt, cursor.createdAt, cursor.id);
+      }
+      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+      return deps.db.all<PipelineQueryRow>(
+        `SELECT e.*, p.slug AS project_slug, p.repo_url AS repo_url, p.visibility AS visibility
+         FROM evaluations e
+         JOIN projects p ON p.id = e.project_id
+         ${whereClause}
+         ORDER BY e.created_at DESC, e.id DESC
+         LIMIT ?`,
+        [...params, limit + 1],
+      );
+    };
+
+    const visibleRows: PipelineQueryRow[] = [];
+    let hasMore = false;
+    let nextCursor: string | undefined;
     if (projectFilterId === null && authenticatedDid) {
       const authCache = new Map<string, boolean>();
-      for (const row of rows) {
-        if (row.visibility === "private") {
-          let allowed = authCache.get(row.project_slug);
-          if (allowed === undefined) {
-            const parsedRepo = parseSlugToRepo(row.project_slug);
-            const repo = await resolveRepoRegistration(parsedRepo.did, parsedRepo.name);
-            allowed = isCallerAuthorizedForRepo({
-              callerDid: authenticatedDid,
-              repoDid: parsedRepo.did,
-              collaborators: repo?.collaborators,
-              adminDids: deps.adminDids,
-              admission: deps.config.spindle.admission,
-              allowedDids: deps.config.spindle.allowedDids,
-            });
-            authCache.set(row.project_slug, allowed);
-          }
-          if (!allowed) {
-            continue;
-          }
-        }
-        visibleRows.push(row);
-        if (visibleRows.length > limit) {
+      let scanCursor = cursorFilter;
+      let exhausted = false;
+      for (let page = 0; page < maxVisibilityScanPages; page += 1) {
+        const rows = await fetchPage(scanCursor);
+        if (rows.length === 0) {
+          exhausted = true;
           break;
         }
+        const rawHasMore = rows.length > limit;
+        for (const row of rows) {
+          if (row.visibility === "private") {
+            let allowed = authCache.get(row.project_slug);
+            if (allowed === undefined) {
+              const parsedRepo = parseSlugToRepo(row.project_slug);
+              const cachedRepo = declaredRepos.get(row.project_slug);
+              const collaborators = deps.getRepo
+                ? ((await deps.getRepo(parsedRepo.did, parsedRepo.name))?.collaborators ??
+                  cachedRepo?.collaborators)
+                : cachedRepo?.collaborators;
+              allowed = isCallerAuthorizedForRepo({
+                callerDid: authenticatedDid,
+                repoDid: parsedRepo.did,
+                collaborators,
+                adminDids: deps.adminDids,
+                admission: deps.config.spindle.admission,
+                allowedDids: deps.config.spindle.allowedDids,
+              });
+              authCache.set(row.project_slug, allowed);
+            }
+            if (!allowed) {
+              continue;
+            }
+          }
+          visibleRows.push(row);
+          if (visibleRows.length > limit) {
+            break;
+          }
+        }
+        if (visibleRows.length > limit) {
+          hasMore = true;
+          break;
+        }
+        if (!rawHasMore) {
+          exhausted = true;
+          break;
+        }
+        const lastScannedRow = rows[rows.length - 1]!;
+        scanCursor = { createdAt: lastScannedRow.created_at, id: lastScannedRow.id };
+      }
+      if (!hasMore && !exhausted && scanCursor !== null) {
+        hasMore = true;
+        nextCursor = encodePipelineCursor(scanCursor.createdAt, scanCursor.id);
       }
     } else {
+      const rows = await fetchPage(cursorFilter);
       visibleRows.push(...rows);
+      hasMore = visibleRows.length > limit;
     }
 
-    const hasMore = visibleRows.length > limit;
-    const pageRows = hasMore ? visibleRows.slice(0, limit) : visibleRows;
+    const pageRows = visibleRows.length > limit ? visibleRows.slice(0, limit) : visibleRows;
     const bindingsByEval = await listEvalBindingsBatch(
       deps.db,
       pageRows.map((row) => row.id),
@@ -1068,12 +1162,13 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       });
     });
     const lastRow = pageRows[pageRows.length - 1];
+    const finalCursor =
+      nextCursor ??
+      (hasMore && lastRow ? encodePipelineCursor(lastRow.created_at, lastRow.id) : undefined);
 
     return c.json({
       pipelines,
-      ...(hasMore && lastRow
-        ? { cursor: encodePipelineCursor(lastRow.created_at, lastRow.id) }
-        : {}),
+      ...(finalCursor !== undefined ? { cursor: finalCursor } : {}),
     });
   });
 
@@ -1125,7 +1220,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     }
     const body = await parseJsonBody(c.req.raw, spindleRetryPipelineSchema);
     if (!body.ok) {
-      return c.json({ error: body.error, message: body.message }, 400);
+      return c.json({ error: body.error, message: body.message }, body.status);
     }
     const found = await findEvaluationWithProject(deps.db, body.data.pipelineId);
     if (!found) {
@@ -1194,7 +1289,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     }
     const body = await parseJsonBody(c.req.raw, spindleCancelPipelineSchema);
     if (!body.ok) {
-      return c.json({ error: body.error, message: body.message }, 400);
+      return c.json({ error: body.error, message: body.message }, body.status);
     }
     const found = await findEvaluationWithProject(deps.db, body.data.pipelineId);
     if (!found) {
@@ -1221,18 +1316,16 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     }
 
     const now = Date.now();
-    const builds = await listBuildsForEvaluation(deps.db, found.evaluation.id);
-    const cancelledBuildIds = builds
-      .filter(
-        (build) =>
-          build.status === "blocked" || build.status === "queued" || build.status === "running",
-      )
-      .map((build) => build.id);
+    const { cancelledBuildIds, activeAttempts } = await loadActiveCancellationTargets(
+      deps.db,
+      found.evaluation.id,
+    );
     await cancelActivePipelineRecords(deps.db, found.evaluation.id, now);
     await deps.onCancel?.({
       evaluation: found.evaluation,
       project: found.project,
       cancelledBuildIds,
+      activeAttempts,
       reason: body.data.reason,
       callerDid: auth.did,
     });
@@ -1257,7 +1350,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     }
     const body = await parseJsonBody(c.req.raw, spindleApprovePipelineSchema);
     if (!body.ok) {
-      return c.json({ error: body.error, message: body.message }, 400);
+      return c.json({ error: body.error, message: body.message }, body.status);
     }
     const found = await findEvaluationWithProject(deps.db, body.data.pipelineId);
     if (!found) {
@@ -1282,7 +1375,19 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       );
     }
     if (!body.data.approved) {
+      const { cancelledBuildIds, activeAttempts } = await loadActiveCancellationTargets(
+        deps.db,
+        found.evaluation.id,
+      );
       await cancelActivePipelineRecords(deps.db, found.evaluation.id, Date.now());
+      await deps.onCancel?.({
+        evaluation: found.evaluation,
+        project: found.project,
+        cancelledBuildIds,
+        activeAttempts,
+        reason: body.data.comment ?? "rejected",
+        callerDid: auth.did,
+      });
       await deps.logStreamHub?.closeChannel(
         buildPipelineChannelKey(found.evaluation.id),
         body.data.comment ?? "rejected",

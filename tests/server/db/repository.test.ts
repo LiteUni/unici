@@ -17,6 +17,7 @@ import {
   onBuildTerminal,
   readLogChunks,
   recordAttemptHeartbeat,
+  releaseFailedBuildClaim,
   setCursor,
   setProviderCooldown,
   upsertBuildPlan,
@@ -222,5 +223,210 @@ describe("repository", () => {
     expect(() => createLibsqlDatabase({ url: "libsql://db.example.com?authToken=secret" })).toThrow(
       "authToken query parameter",
     );
+  });
+
+  it("guards terminal DAG transitions, preserves running status in upsertBuildPlan, and allocates unique attempt numbers", async () => {
+    const db = createNodeSqliteDatabase(":memory:");
+    try {
+      await runMigrations(db);
+      const project = await upsertProject(db, {
+        slug: "acme/dag",
+        displayName: "DAG",
+        forge: "github",
+        repoUrl: "https://github.com/acme/dag",
+      });
+      const jobset = await upsertJobset(db, { projectId: project.id, name: "main" });
+      const { evaluation } = await findOrCreateEvaluation(db, {
+        projectId: project.id,
+        jobsetId: jobset.id,
+        commitSha: "sha-dag",
+      });
+      const builds = await upsertBuildPlan(db, {
+        evaluationId: evaluation.id,
+        projectId: project.id,
+        jobsetId: jobset.id,
+        trustTier: "trusted_only",
+        builds: [
+          {
+            attrPath: "a",
+            system: "x86_64-linux",
+            drvPath: "/nix/store/a.drv",
+            nixName: "a",
+            outputs: [],
+          },
+          {
+            attrPath: "b",
+            system: "x86_64-linux",
+            drvPath: "/nix/store/b.drv",
+            nixName: "b",
+            outputs: [],
+          },
+          {
+            attrPath: "c",
+            system: "x86_64-linux",
+            drvPath: "/nix/store/c.drv",
+            nixName: "c",
+            dependsOnDrvPaths: ["/nix/store/a.drv", "/nix/store/b.drv"],
+            outputs: [],
+          },
+        ],
+      });
+      const a = builds.find((entry) => entry.attrPath === "a")!;
+      const b = builds.find((entry) => entry.attrPath === "b")!;
+      const c = builds.find((entry) => entry.attrPath === "c")!;
+
+      await db.run("UPDATE builds SET status = 'running' WHERE id = ?", [a.id]);
+      const replanned = await upsertBuildPlan(db, {
+        evaluationId: evaluation.id,
+        projectId: project.id,
+        jobsetId: jobset.id,
+        trustTier: "trusted_only",
+        builds: [
+          {
+            attrPath: "a",
+            system: "x86_64-linux",
+            drvPath: "/nix/store/a.drv",
+            nixName: "a",
+            outputs: [],
+          },
+        ],
+      });
+      expect(replanned.find((entry) => entry.id === a.id)?.status).toBe("running");
+
+      const [failedA, succeededB] = await Promise.all([
+        onBuildTerminal(db, { buildId: a.id, status: "failed_build" }),
+        onBuildTerminal(db, { buildId: b.id, status: "succeeded" }),
+      ]);
+      expect(failedA.dependencyFailedBuildIds).toEqual([c.id]);
+      expect(succeededB.unblockedBuildIds).toEqual([]);
+      expect(
+        (await db.first<{ status: string }>("SELECT status FROM builds WHERE id = ?", [c.id]))
+          ?.status,
+      ).toBe("dependency_failed");
+
+      // Terminal build cannot be overwritten by a subsequent transition
+      const replay = await onBuildTerminal(db, { buildId: a.id, status: "succeeded" });
+      expect(replay).toEqual({ unblockedBuildIds: [], dependencyFailedBuildIds: [] });
+
+      const [att1, att2] = await Promise.all([
+        createAttempt(db, { buildId: b.id, providerId: "p1" }),
+        createAttempt(db, { buildId: b.id, providerId: "p2" }),
+      ]);
+      expect([att1.attemptNo, att2.attemptNo].toSorted((x, y) => x - y)).toEqual([1, 2]);
+
+      // Failed dispatch recovery resets running build only when no live dispatched/running attempt exists
+      await db.run("UPDATE builds SET status = 'running', current_attempt_id = ? WHERE id = ?", [
+        att2.id,
+        b.id,
+      ]);
+      expect(await releaseFailedBuildClaim(db, b.id)).toBe(false);
+      await completeAttempt(db, {
+        attemptId: att1.id,
+        status: "infra_error",
+        failureKind: "dispatch_error",
+      });
+      await completeAttempt(db, {
+        attemptId: att2.id,
+        status: "infra_error",
+        failureKind: "dispatch_error",
+      });
+      expect(await releaseFailedBuildClaim(db, b.id)).toBe(true);
+      expect(
+        await db.first<{ status: string; current_attempt_id: string | null }>(
+          "SELECT status, current_attempt_id FROM builds WHERE id = ?",
+          [b.id],
+        ),
+      ).toEqual({ status: "queued", current_attempt_id: null });
+
+      // Retrying onBuildTerminal on an already-terminal target reconciles stranded dependents
+      const dBuild = (
+        await upsertBuildPlan(db, {
+          evaluationId: evaluation.id,
+          projectId: project.id,
+          jobsetId: jobset.id,
+          trustTier: "trusted_only",
+          builds: [
+            {
+              attrPath: "d",
+              system: "x86_64-linux",
+              drvPath: "/nix/store/d.drv",
+              nixName: "d",
+              dependsOnDrvPaths: ["/nix/store/a.drv"],
+              outputs: [],
+            },
+          ],
+        })
+      ).find((entry) => entry.attrPath === "d")!;
+      await db.run("UPDATE builds SET status = 'blocked' WHERE id = ?", [dBuild.id]);
+      const reconciled = await onBuildTerminal(db, { buildId: a.id, status: "succeeded" });
+      expect(reconciled.dependencyFailedBuildIds).toEqual([dBuild.id]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("wraps libSQL batch statements in conditional BEGIN IMMEDIATE / COMMIT / ROLLBACK", async () => {
+    const capturedRequests: Array<{
+      requests: Array<{
+        type: string;
+        batch?: { steps: Array<{ condition?: unknown; stmt: { sql: string } }> };
+      }>;
+    }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const rawBody = input instanceof Request ? await input.text() : String(init?.body);
+      const payload = JSON.parse(rawBody) as (typeof capturedRequests)[number];
+      capturedRequests.push(payload);
+      const batchReq = payload.requests.find((req) => req.type === "batch");
+      const stepResults = (batchReq?.batch?.steps ?? []).map(() => ({
+        cols: [],
+        rows: [],
+        affected_row_count: 1,
+      }));
+      return Response.json({
+        baton: null,
+        base_url: null,
+        results: [
+          {
+            type: "ok",
+            response: {
+              type: "batch",
+              result: {
+                step_results: stepResults,
+                step_errors: stepResults.map(() => null),
+              },
+            },
+          },
+        ],
+      });
+    };
+    const libsql = createLibsqlDatabase({ url: "https://db.example.com", fetch: mockFetch });
+    try {
+      const results = await libsql.batch([
+        {
+          sql: "INSERT INTO cursors (name, value, updated_at) VALUES (?, ?, ?)",
+          params: ["c1", "v1", 1],
+        },
+      ]);
+      expect(results).toHaveLength(1);
+      const steps =
+        capturedRequests[0]?.requests.find((req) => req.type === "batch")?.batch?.steps ?? [];
+      expect(steps.map((step) => step.stmt.sql)).toEqual([
+        "BEGIN IMMEDIATE",
+        "INSERT INTO cursors (name, value, updated_at) VALUES (?, ?, ?)",
+        "COMMIT",
+        "ROLLBACK",
+      ]);
+      expect(steps[1]?.condition).toEqual({ type: "ok", step: 0 });
+      expect(steps[2]?.condition).toEqual({ type: "ok", step: 1 });
+      expect(steps[3]?.condition).toEqual({
+        type: "and",
+        conds: [
+          { type: "ok", step: 0 },
+          { type: "not", cond: { type: "ok", step: 2 } },
+        ],
+      });
+    } finally {
+      libsql.close();
+    }
   });
 });

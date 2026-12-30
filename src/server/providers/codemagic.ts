@@ -11,7 +11,7 @@ import {
   type ProviderDispatchResult,
 } from "./provider.ts";
 
-const defaultCodemagicBaseUrl = "https://codemagic.io";
+const defaultCodemagicBaseUrl = "https://api.codemagic.io";
 
 const codemagicBuildResponseSchema = v.object({
   buildId: v.optional(v.pipe(v.string(), v.minLength(1))),

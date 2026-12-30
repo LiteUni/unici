@@ -65,10 +65,17 @@ describe("github webhook helpers", () => {
 
   it("maps runner labels to Nix systems", () => {
     expect(mapRunnerLabelsToSystem(["macos-13"])).toBe("x86_64-darwin");
+    expect(mapRunnerLabelsToSystem(["macos-14"])).toBe("aarch64-darwin");
     expect(mapRunnerLabelsToSystem(["macos-15"])).toBe("aarch64-darwin");
+    expect(mapRunnerLabelsToSystem(["macos-latest"])).toBe("aarch64-darwin");
+    expect(mapRunnerLabelsToSystem(["macos-15-intel"])).toBe("x86_64-darwin");
+    expect(mapRunnerLabelsToSystem(["macos-26-intel"])).toBe("x86_64-darwin");
+    expect(mapRunnerLabelsToSystem(["macos-latest", "macos-13"])).toBe("x86_64-darwin");
+    expect(mapRunnerLabelsToSystem(["self-hosted", "macos-15", "x64"])).toBe("x86_64-darwin");
     expect(mapRunnerLabelsToSystem(["ubuntu-24.04-arm"])).toBe("aarch64-linux");
     expect(mapRunnerLabelsToSystem(["ubuntu-latest"])).toBe("x86_64-linux");
     expect(mapRunnerLabelsToSystem(["windows-latest"])).toBeNull();
+    expect(mapRunnerLabelsToSystem(["xcode-26"])).toBeNull();
   });
 });
 
@@ -228,5 +235,110 @@ systems = ["aarch64-darwin"]
     const cancelData = (await cancelResp.json()) as { skipped: string };
     expect(cancelData.skipped).toBe("user-initiated cancellation");
     expect(dispatched).toHaveLength(1);
+  });
+
+  it("auto-registers webhook repositories for UNICI_ALLOWED_OWNERS and skips disabled projects", async () => {
+    const db = createNodeSqliteDatabase(":memory:");
+    await runMigrations(db);
+    await upsertProject(db, {
+      slug: "acme/off",
+      displayName: "acme/off",
+      forge: "github",
+      repoUrl: "https://github.com/acme/off",
+      enabled: false,
+    });
+    const config = loadServerConfig({
+      UNICI_PUBLIC_BASE_URL: "https://ci.example.com",
+      UNICI_GITHUB_WEBHOOK_SECRET: "wh-secret",
+      UNICI_ALLOWED_OWNERS: JSON.stringify(["Acme"]),
+    });
+    const app = createGithubWebhookRoutes({ db, config });
+    const postPush = async (fullName: string) => {
+      const payload = JSON.stringify({
+        ref: "refs/heads/main",
+        after: "sha-1",
+        repository: { full_name: fullName, default_branch: "main" },
+      });
+      const sig = await signGitHubWebhookPayload({ payload, secret: "wh-secret" });
+      return app.request("/api/v1/webhooks/github", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-github-event": "push",
+          "x-hub-signature-256": sig,
+        },
+        body: payload,
+      });
+    };
+
+    expect(((await (await postPush("Acme/AutoRepo")).json()) as { handled: boolean }).handled).toBe(
+      true,
+    );
+    expect(
+      await db.first<{ visibility: string }>(
+        "SELECT visibility FROM projects WHERE slug = 'acme/autorepo'",
+      ),
+    ).toEqual({ visibility: "private" });
+    expect(((await (await postPush("Acme/off")).json()) as { handled: boolean }).handled).toBe(
+      false,
+    );
+    expect(((await (await postPush("Other/Repo")).json()) as { handled: boolean }).handled).toBe(
+      false,
+    );
+  });
+
+  it("skips unmapped runner labels before loading fallback policy or trigger context", async () => {
+    const db = createNodeSqliteDatabase(":memory:");
+    await runMigrations(db);
+    await upsertProject(db, {
+      slug: "acme/win",
+      displayName: "acme/win",
+      forge: "github",
+      repoUrl: "https://github.com/acme/win",
+    });
+    let policyCalled = false;
+    let triggerCalled = false;
+    const config = loadServerConfig({
+      UNICI_PUBLIC_BASE_URL: "https://ci.example.com",
+      UNICI_GITHUB_WEBHOOK_SECRET: "wh-secret",
+    });
+    const app = createGithubWebhookRoutes({
+      db,
+      config,
+      loadFallbackPolicy: async () => {
+        policyCalled = true;
+        return null;
+      },
+      resolveTriggerContext: async () => {
+        triggerCalled = true;
+        return { trigger: "push", prNumber: null, isForkPr: false };
+      },
+    });
+    const payload = JSON.stringify({
+      action: "completed",
+      repository: { full_name: "acme/win" },
+      workflow_job: {
+        id: 1,
+        run_id: 2,
+        name: "win-job",
+        head_sha: "sha-win",
+        conclusion: "failure",
+        labels: ["windows-latest"],
+        steps: [],
+      },
+    });
+    const sig = await signGitHubWebhookPayload({ payload, secret: "wh-secret" });
+    const res = await app.request("/api/v1/webhooks/github", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "workflow_job",
+        "x-hub-signature-256": sig,
+      },
+      body: payload,
+    });
+    expect(((await res.json()) as { skipped: string }).skipped).toBe("unmapped runner labels");
+    expect(policyCalled).toBe(false);
+    expect(triggerCalled).toBe(false);
   });
 });

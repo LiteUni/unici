@@ -11,6 +11,7 @@ import {
   listBuildsForEvaluation,
   listProjects,
   recordWebhookDelivery,
+  releaseFailedBuildClaim,
   upsertBuildPlan,
   upsertJobset,
 } from "../db/repository.ts";
@@ -20,7 +21,7 @@ import {
   type GitHubAppTokenProvider,
 } from "../facades/github-checks.ts";
 import { readBoundedBytes } from "../http/body.ts";
-import { extractRepoFullNameFromUrl } from "../http/url.ts";
+import { resolveGitHubProject } from "./github-projects.ts";
 import type { ComputeProvider } from "../providers/provider.ts";
 import { dispatchFallback, type DispatchFallbackResult } from "../scheduler/router.ts";
 
@@ -30,6 +31,7 @@ const textDecoder = new TextDecoder();
 const repositoryPayloadSchema = v.object({
   full_name: v.pipe(v.string(), v.minLength(1)),
   default_branch: v.optional(v.string()),
+  private: v.optional(v.boolean()),
 });
 
 const pushEventSchema = v.object({
@@ -146,37 +148,65 @@ export function classifyWorkflowJobFailure(
 }
 
 export function mapRunnerLabelsToSystem(labels: readonly string[]): string | null {
-  for (const rawLabel of labels) {
-    const label = rawLabel.toLowerCase().trim();
-    if (label.startsWith("macos-13")) {
+  const normalized = labels
+    .map((raw) => raw.toLowerCase().trim())
+    .filter((label) => label.length > 0);
+  const hasArmHint = normalized.some(
+    (label) =>
+      label === "arm64" ||
+      label === "aarch64" ||
+      label.includes("-arm64") ||
+      label.includes("-aarch64") ||
+      (label.startsWith("ubuntu-") && label.includes("-arm")),
+  );
+  const hasX64Hint = normalized.some(
+    (label) =>
+      label === "x64" ||
+      label === "x86_64" ||
+      label === "intel" ||
+      label.endsWith("-intel") ||
+      label.endsWith("-x64") ||
+      label.endsWith("-x86_64"),
+  );
+
+  // Check Intel/x64 macOS hints before generic macos-* prefixes (macos-26-intel, macos-15-intel, macos-13)
+  const hasMacosLabel = normalized.some((label) => label.startsWith("macos-"));
+  if (hasMacosLabel) {
+    if (
+      normalized.some((label) => label.startsWith("macos-13")) ||
+      normalized.some(
+        (label) =>
+          label.startsWith("macos-") &&
+          (label.endsWith("-intel") || label.endsWith("-x64") || label.endsWith("-x86_64")),
+      ) ||
+      (hasX64Hint && !hasArmHint)
+    ) {
       return "x86_64-darwin";
     }
-    if (label.startsWith("macos-")) {
-      return "aarch64-darwin";
-    }
-    if (label.startsWith("ubuntu-") && label.includes("-arm")) {
-      return "aarch64-linux";
-    }
-    if (label.startsWith("ubuntu-")) {
-      return "x86_64-linux";
-    }
+    return "aarch64-darwin";
+  }
+
+  // Nix does not build natively on Windows, and standalone xcode-* labels pair with macos-*
+  if (normalized.some((label) => label.startsWith("ubuntu-"))) {
+    return hasArmHint ? "aarch64-linux" : "x86_64-linux";
   }
   return null;
 }
 
-function matchProjectByRepo(projects: readonly Project[], repoFullName: string): Project | null {
-  const target = repoFullName.toLowerCase();
-  return (
-    projects.find((project) => {
-      if (!project.enabled) {
-        return false;
-      }
-      if (project.slug.toLowerCase() === target) {
-        return true;
-      }
-      return extractRepoFullNameFromUrl(project.repoUrl) === target;
-    }) ?? null
-  );
+async function resolveWebhookProject(
+  deps: GithubWebhookDeps,
+  projects: readonly Project[],
+  repository: v.InferOutput<typeof repositoryPayloadSchema>,
+): Promise<Project | null> {
+  const resolved = await resolveGitHubProject({
+    db: deps.db,
+    projects,
+    repoFullName: repository.full_name,
+    allowedOwners: deps.config.allowedOwners,
+    defaultBranch: repository.default_branch,
+    visibility: repository.private === false ? "public" : "private",
+  });
+  return resolved.ok ? resolved.project : null;
 }
 
 interface ExistingEvalRow {
@@ -241,6 +271,7 @@ export interface GithubWebhookDeps {
     project: Project;
     repoFullName: string;
     commitSha: string;
+    installationId?: string | null;
   }) => Promise<UniciFallbackConfig | string | null>;
   fetchAnnotations?: (params: {
     repoFullName: string;
@@ -277,7 +308,12 @@ export interface GithubWebhookDeps {
 
 async function resolveFallbackPolicy(
   deps: GithubWebhookDeps,
-  params: { project: Project; repoFullName: string; commitSha: string },
+  params: {
+    project: Project;
+    repoFullName: string;
+    commitSha: string;
+    installationId?: string | null;
+  },
 ): Promise<UniciFallbackConfig | null> {
   if (!deps.loadFallbackPolicy) {
     return null;
@@ -388,7 +424,7 @@ export function createGithubWebhookRoutes(deps: GithubWebhookDeps): Hono {
       if (!parsed.success) {
         return c.json({ error: parsed.issues[0]?.message ?? "invalid push payload" }, 400);
       }
-      const project = matchProjectByRepo(projects, parsed.output.repository.full_name);
+      const project = await resolveWebhookProject(deps, projects, parsed.output.repository);
       await deps.onPush?.(parsed.output, project);
       return c.json({ ok: true, event: "push", handled: project !== null });
     }
@@ -398,7 +434,7 @@ export function createGithubWebhookRoutes(deps: GithubWebhookDeps): Hono {
       if (!parsed.success) {
         return c.json({ error: parsed.issues[0]?.message ?? "invalid pull_request payload" }, 400);
       }
-      const project = matchProjectByRepo(projects, parsed.output.repository.full_name);
+      const project = await resolveWebhookProject(deps, projects, parsed.output.repository);
       await deps.onPullRequest?.(parsed.output, project);
       return c.json({ ok: true, event: "pull_request", handled: project !== null });
     }
@@ -408,7 +444,7 @@ export function createGithubWebhookRoutes(deps: GithubWebhookDeps): Hono {
       if (!parsed.success) {
         return c.json({ error: parsed.issues[0]?.message ?? "invalid workflow_run payload" }, 400);
       }
-      const project = matchProjectByRepo(projects, parsed.output.repository.full_name);
+      const project = await resolveWebhookProject(deps, projects, parsed.output.repository);
       await deps.onWorkflowRun?.(parsed.output, project);
       return c.json({ ok: true, event: "workflow_run", handled: project !== null });
     }
@@ -421,7 +457,7 @@ export function createGithubWebhookRoutes(deps: GithubWebhookDeps): Hono {
       if (parsed.output.action !== "rerequested") {
         return c.json({ ok: true, event: "check_run", skipped: "action ignored" });
       }
-      const project = matchProjectByRepo(projects, parsed.output.repository.full_name);
+      const project = await resolveWebhookProject(deps, projects, parsed.output.repository);
       await deps.onCheckRunRerequested?.(parsed.output, project);
       return c.json({ ok: true, event: "check_run", handled: project !== null });
     }
@@ -443,26 +479,33 @@ export function createGithubWebhookRoutes(deps: GithubWebhookDeps): Hono {
         });
       }
       const repoFullName = parsed.output.repository.full_name;
-      const project = matchProjectByRepo(projects, repoFullName);
+      const system = mapRunnerLabelsToSystem(job.labels);
+      if (!system) {
+        return c.json({ ok: true, event: "workflow_job", skipped: "unmapped runner labels" });
+      }
+      const project = await resolveWebhookProject(deps, projects, parsed.output.repository);
       if (!project) {
         return c.json({ ok: true, event: "workflow_job", skipped: "untracked repository" });
       }
-      const policy = await resolveFallbackPolicy(deps, {
-        project,
-        repoFullName,
-        commitSha: job.head_sha,
-      });
-      if (!policy || !policy.enabled) {
-        return c.json({ ok: true, event: "workflow_job", skipped: "fallback disabled" });
-      }
-      if (isWorkflowExcluded(job.workflow_name, policy.exclude_workflows)) {
-        return c.json({ ok: true, event: "workflow_job", skipped: "workflow excluded" });
-      }
-
       const installationId =
         parsed.output.installation?.id !== undefined
           ? String(parsed.output.installation.id)
           : (deps.config.githubApp?.installationId ?? null);
+      const policy = await resolveFallbackPolicy(deps, {
+        project,
+        repoFullName,
+        commitSha: job.head_sha,
+        installationId,
+      });
+      if (!policy || !policy.enabled) {
+        return c.json({ ok: true, event: "workflow_job", skipped: "fallback disabled" });
+      }
+      if (policy.systems.length > 0 && !policy.systems.includes(system)) {
+        return c.json({ ok: true, event: "workflow_job", skipped: "system excluded" });
+      }
+      if (isWorkflowExcluded(job.workflow_name, policy.exclude_workflows)) {
+        return c.json({ ok: true, event: "workflow_job", skipped: "workflow excluded" });
+      }
       const triggerContext = deps.resolveTriggerContext
         ? await deps.resolveTriggerContext({
             repoFullName,
@@ -473,14 +516,6 @@ export function createGithubWebhookRoutes(deps: GithubWebhookDeps): Hono {
 
       if (!isTriggerAllowed(triggerContext.trigger, policy.triggers)) {
         return c.json({ ok: true, event: "workflow_job", skipped: "trigger excluded" });
-      }
-
-      const system = mapRunnerLabelsToSystem(job.labels);
-      if (!system) {
-        return c.json({ ok: true, event: "workflow_job", skipped: "unmapped runner labels" });
-      }
-      if (policy.systems.length > 0 && !policy.systems.includes(system)) {
-        return c.json({ ok: true, event: "workflow_job", skipped: "system excluded" });
       }
 
       const gitRef = job.head_branch ? `refs/heads/${job.head_branch}` : null;
@@ -617,17 +652,11 @@ export function createGithubWebhookRoutes(deps: GithubWebhookDeps): Hono {
           trustTier,
         });
       } catch (error) {
-        await deps.db.run(
-          "UPDATE builds SET status = 'queued', updated_at = ? WHERE id = ? AND status = 'running' AND current_attempt_id IS NULL",
-          [Date.now(), build.id],
-        );
+        await releaseFailedBuildClaim(deps.db, build.id);
         throw error;
       }
       if (!dispatchResult.dispatched) {
-        await deps.db.run(
-          "UPDATE builds SET status = 'queued', updated_at = ? WHERE id = ? AND status = 'running' AND current_attempt_id IS NULL",
-          [Date.now(), build.id],
-        );
+        await releaseFailedBuildClaim(deps.db, build.id);
       }
 
       if (dispatchResult.dispatched && deps.onEvaluationUpdated) {

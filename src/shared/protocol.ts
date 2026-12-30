@@ -72,6 +72,7 @@ export const projectSchema = v.object({
   defaultBranch: v.pipe(v.string(), v.minLength(1)),
   visibility: visibilitySchema,
   enabled: v.boolean(),
+  knotDid: v.optional(v.nullable(v.string())),
   createdAt: v.number(),
   updatedAt: v.number(),
 });
@@ -317,6 +318,7 @@ export const claimAttemptResponseSchema = v.object({
   diskGbHint: v.nullable(v.number()),
   timeoutSecHint: v.number(),
   substituters: v.array(v.string()),
+  extraTrustedPublicKeys: v.optional(v.array(v.string())),
   heartbeatIntervalSec: v.number(),
   writeCredentials: v.optional(v.array(cacheWriteCredentialsSchema)),
 });

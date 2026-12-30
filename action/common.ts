@@ -1,13 +1,26 @@
-import { appendFile, readFile, writeFile } from "node:fs/promises";
+import { appendFile, readFile, rename, writeFile } from "node:fs/promises";
 import * as v from "valibot";
 import { normalizeHttpUrl } from "../src/cli/client/reporter.ts";
 import { trustTierSchema, type TrustTier } from "../src/shared/protocol.ts";
+
+export const actionModeSchema = v.picklist(["auto", "nix", "job"]);
+export type ActionMode = v.InferOutput<typeof actionModeSchema>;
+
+export const resolvedActionModeSchema = v.picklist(["nix", "job"]);
+export type ResolvedActionMode = v.InferOutput<typeof resolvedActionModeSchema>;
+
+export const actionJobStatusSchema = v.picklist(["succeeded", "failed", "cancelled"]);
+export type ActionJobStatus = v.InferOutput<typeof actionJobStatusSchema>;
 
 export const actionStateSchema = v.object({
   serverUrl: v.pipe(v.string(), v.minLength(1)),
   oidcAudience: v.pipe(v.string(), v.minLength(1)),
   evaluationId: v.pipe(v.string(), v.minLength(1)),
   attemptId: v.optional(v.string()),
+  buildId: v.optional(v.string()),
+  mode: v.optional(resolvedActionModeSchema),
+  jobName: v.optional(v.string()),
+  finalStatus: v.optional(actionJobStatusSchema),
   projectSlug: v.pipe(v.string(), v.minLength(1)),
   jobsetName: v.pipe(v.string(), v.minLength(1)),
   commitSha: v.pipe(v.string(), v.minLength(1)),
@@ -62,13 +75,49 @@ export async function appendGithubKeyValues(
 }
 
 export async function writeActionState(path: string, state: ActionState): Promise<void> {
-  await writeFile(path, JSON.stringify(state, null, 2), { encoding: "utf8", mode: 0o600 });
+  const tempPath = `${path}.tmp-${crypto.randomUUID()}`;
+  await writeFile(tempPath, JSON.stringify(state, null, 2), { encoding: "utf8", mode: 0o600 });
+  await rename(tempPath, path);
 }
 
 export async function readActionState(path: string): Promise<ActionState> {
   const raw = await readFile(path, "utf8");
   const decoded: unknown = JSON.parse(raw);
   return v.parse(actionStateSchema, decoded);
+}
+
+export function normalizeJobStatus(raw: string | undefined): ActionJobStatus | undefined {
+  const normalized = raw?.trim().toLowerCase();
+  if (normalized === "success" || normalized === "succeeded") {
+    return "succeeded";
+  }
+  if (normalized === "failure" || normalized === "failed") {
+    return "failed";
+  }
+  if (normalized === "cancelled" || normalized === "canceled") {
+    return "cancelled";
+  }
+  return undefined;
+}
+
+export function inferRunnerSystem(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const os = env.RUNNER_OS?.trim().toLowerCase();
+  const arch = env.RUNNER_ARCH?.trim().toLowerCase();
+  if (os === "linux" && arch === "x64") {
+    return "x86_64-linux";
+  }
+  if (os === "linux" && arch === "arm64") {
+    return "aarch64-linux";
+  }
+  if (os === "macos" && arch === "arm64") {
+    return "aarch64-darwin";
+  }
+  if (os === "macos" && arch === "x64") {
+    return "x86_64-darwin";
+  }
+  return "unknown";
 }
 
 export async function fetchGitHubOidcToken(params: {

@@ -28,7 +28,6 @@ export default defineConfig({
             name: d1Name,
             ...(d1DatabaseId ? { id: d1DatabaseId } : {}),
           }),
-      LIBSQL_URL: libsqlUrl ? bindings.text(libsqlUrl) : undefined,
       LOG_STREAM: bindings.durableObject({
         worker: workerName,
         exportName: "LogStreamDO",

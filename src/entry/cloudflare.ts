@@ -12,12 +12,38 @@ import {
   type DurableObjectStateLike,
 } from "../server/do/log-stream.ts";
 import {
+  createGitHubAppTokenProvider,
+  type GitHubAppTokenProvider,
+} from "../server/facades/github-checks.ts";
+import {
   createSpindleJetstreamEventHandler,
   drainJetstreamBurst,
   type JetstreamBurstOptions,
 } from "../server/facades/spindle/jetstream.ts";
 
 const scheduledJetstreamBudgetMs = 250;
+// Reuse GitHub installation tokens and immutable repo file results across requests in the same isolate
+const workerFlakeLockCache = new Map<string, string | null>();
+const workerFallbackPolicyCache = new Map<string, string | null>();
+let cachedTokenProvider: { key: string; provider: GitHubAppTokenProvider } | null = null;
+
+function getWorkerGithubAppTokens(
+  config: ReturnType<typeof loadServerConfig>,
+): GitHubAppTokenProvider | undefined {
+  if (!config.githubApp) {
+    return undefined;
+  }
+  const key = `${config.githubApp.appId}\0${config.githubApp.privateKeyPem}`;
+  if (cachedTokenProvider?.key === key) {
+    return cachedTokenProvider.provider;
+  }
+  const provider = createGitHubAppTokenProvider({
+    appId: config.githubApp.appId,
+    privateKeyPem: config.githubApp.privateKeyPem,
+  });
+  cachedTokenProvider = { key, provider };
+  return provider;
+}
 
 export interface CloudflareWorkerEnv extends ServerRuntimeEnv {
   ASSETS?: { fetch(request: Request): Promise<Response> };
@@ -116,8 +142,19 @@ export default {
     _ctx: ExecutionContext,
   ): Promise<Response> {
     const url = new URL(request.url);
-    if (request.method === "GET" && url.pathname === "/styles.css" && env.ASSETS) {
-      return env.ASSETS.fetch(request);
+    if (
+      (request.method === "GET" || request.method === "HEAD") &&
+      url.pathname === "/styles.css" &&
+      env.ASSETS
+    ) {
+      const assetResponse = await env.ASSETS.fetch(request);
+      const headers = new Headers(assetResponse.headers);
+      headers.set("X-Content-Type-Options", "nosniff");
+      return new Response(assetResponse.body, {
+        status: assetResponse.status,
+        statusText: assetResponse.statusText,
+        headers,
+      });
     }
 
     const config = loadServerConfig(env);
@@ -127,6 +164,9 @@ export default {
         db,
         config,
         envLookup: buildEnvLookup(env),
+        githubAppTokens: getWorkerGithubAppTokens(config),
+        flakeLockCache: workerFlakeLockCache,
+        fallbackPolicyCache: workerFallbackPolicyCache,
         logStreamHub: createDurableObjectLogStreamHub(env.LOG_STREAM),
         logStreamUpgrade: createDurableObjectLogStreamUpgrade(env.LOG_STREAM),
         onError: (error) => {

@@ -177,6 +177,13 @@ describe("github OIDC ingest and claim-token routes", () => {
             dependsOnDrvPaths: ["/nix/store/app.drv"],
             outputs: [{ name: "out", outPath: "/nix/store/check-out" }],
           },
+          {
+            attrPath: "packages.oom",
+            system: "x86_64-linux",
+            drvPath: "/nix/store/oom.drv",
+            nixName: "oom",
+            outputs: [{ name: "out", outPath: "/nix/store/oom-out" }],
+          },
         ],
       }),
     });
@@ -190,6 +197,7 @@ describe("github OIDC ingest and claim-token routes", () => {
     expect(planData.evaluation.trustTier).toBe("ephemeral_sandboxed");
     const appBuild = planData.builds.find((b) => b.attrPath === "packages.app")!;
     const checkBuild = planData.builds.find((b) => b.attrPath === "packages.check")!;
+    const oomBuild = planData.builds.find((b) => b.attrPath === "packages.oom")!;
     expect(appBuild.outputs).toHaveLength(2);
     expect(checkBuild.status).toBe("blocked");
 
@@ -216,7 +224,7 @@ describe("github OIDC ingest and claim-token routes", () => {
     expect(chunks.length).toBe(2);
     expect(frames.length).toBe(2);
 
-    // drv_failed never triggers fallback
+    // drv_failed marks build terminal and never triggers fallback (even on subsequent complete calls)
     const drvFailResp = await app.request("/api/v1/ingest/complete", {
       method: "POST",
       headers: {
@@ -235,8 +243,8 @@ describe("github OIDC ingest and claim-token routes", () => {
     expect(drvFailData.dispatchedFallback).toBe(false);
     expect(dispatchedIds).toHaveLength(0);
 
-    // oom triggers fallback dispatch
-    const oomResp = await app.request("/api/v1/ingest/complete", {
+    // Replaying complete with oom on an already-terminal build does not dispatch fallback
+    const terminalReplayResp = await app.request("/api/v1/ingest/complete", {
       method: "POST",
       headers: {
         authorization: `Bearer ${prToken}`,
@@ -247,6 +255,24 @@ describe("github OIDC ingest and claim-token routes", () => {
         buildId: checkBuild.id,
         status: "failed",
         logTail: "builder for /nix/store/check.drv failed due to signal 9",
+      }),
+    });
+    expect(
+      ((await terminalReplayResp.json()) as { dispatchedFallback: boolean }).dispatchedFallback,
+    ).toBe(false);
+
+    // oom on a non-terminal build triggers fallback dispatch
+    const oomResp = await app.request("/api/v1/ingest/complete", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${prToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        evaluationId: planData.evaluation.id,
+        buildId: oomBuild.id,
+        status: "failed",
+        logTail: "builder for /nix/store/oom.drv failed due to signal 9",
       }),
     });
     expect(oomResp.status).toBe(200);
@@ -278,6 +304,14 @@ describe("github OIDC ingest and claim-token routes", () => {
       "https://cache.example.com",
     ]);
     expect(claimData.writeCredentials).toBeUndefined();
+
+    // Duplicate claim of a running attempt is rejected so credentials are never reissued
+    const replayClaimResp = await app.request("/api/v1/attempts/claim", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: claimToken, runnerName: "cnb-replay" }),
+    });
+    expect(replayClaimResp.status).toBe(409);
 
     const hbResp = await app.request("/api/v1/attempts/heartbeat", {
       method: "POST",
@@ -325,10 +359,254 @@ describe("github OIDC ingest and claim-token routes", () => {
     });
     expect(finalResp.status).toBe(200);
     expect(frames.some((f) => f.frame.type === "control" && f.frame.state === "eof")).toBe(true);
-    const refreshedBuild = await getBuildById(db, checkBuild.id);
+    const refreshedBuild = await getBuildById(db, oomBuild.id);
     expect(refreshedBuild?.status).toBe("succeeded");
-    const attempts = await listAttemptsForBuild(db, checkBuild.id);
+    const attempts = await listAttemptsForBuild(db, oomBuild.id);
     expect(attempts).toHaveLength(2);
+  });
+
+  it("auto-registers allowlisted owners fail-closed as private, rejects disabled and unlisted repos, and supports parallel job builds", async () => {
+    clearJwksCache();
+    const { sign, jwksFetch } = await createTestOidcSigner();
+    const db = createNodeSqliteDatabase(":memory:");
+    await runMigrations(db);
+    await upsertProject(db, {
+      slug: "myorg/disabled-repo",
+      displayName: "myorg/disabled-repo",
+      forge: "github",
+      repoUrl: "https://github.com/myorg/disabled-repo",
+      enabled: false,
+    });
+    const config = loadServerConfig({
+      UNICI_PUBLIC_BASE_URL: "https://ci.example.com",
+      UNICI_ALLOWED_OWNERS: "MyOrg",
+    });
+    const app = createGithubIngestRoutes({ db, config, fetchImpl: jwksFetch });
+
+    const unlistedToken = await sign({
+      repository: "OtherOrg/secret",
+      repository_id: "1",
+      run_id: "10",
+      run_attempt: "1",
+      sha: "sha-1",
+      ref: "refs/heads/main",
+    });
+    expect(
+      (
+        await app.request("/api/v1/ingest/plan", {
+          method: "POST",
+          headers: { authorization: `Bearer ${unlistedToken}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            projectSlug: "OtherOrg/secret",
+            jobsetName: "main",
+            commitSha: "sha-1",
+            builds: [],
+          }),
+        })
+      ).status,
+    ).toBe(403);
+
+    const disabledToken = await sign({
+      repository: "MyOrg/disabled-repo",
+      repository_id: "2",
+      run_id: "11",
+      run_attempt: "1",
+      sha: "sha-2",
+      ref: "refs/heads/main",
+    });
+    expect(
+      (
+        await app.request("/api/v1/ingest/plan", {
+          method: "POST",
+          headers: { authorization: `Bearer ${disabledToken}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            projectSlug: "MyOrg/disabled-repo",
+            jobsetName: "main",
+            commitSha: "sha-2",
+            builds: [],
+          }),
+        })
+      ).status,
+    ).toBe(403);
+
+    const allowedToken = await sign({
+      repository: "MyOrg/NewRepo",
+      repository_id: "3",
+      run_id: "12",
+      run_attempt: "1",
+      sha: "sha-3",
+      ref: "refs/heads/main",
+    });
+    const planA = await app.request("/api/v1/ingest/plan", {
+      method: "POST",
+      headers: { authorization: `Bearer ${allowedToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        projectSlug: "MyOrg/NewRepo",
+        jobsetName: "main",
+        commitSha: "sha-3",
+        builds: [
+          {
+            attrPath: "job-a",
+            system: "x86_64-linux",
+            drvPath: "job:gha:12:1:job-a",
+            nixName: "job-a",
+            outputs: [],
+          },
+        ],
+      }),
+    });
+    expect(planA.status).toBe(201);
+    const dataA = (await planA.json()) as { evaluationId: string; builds: Array<{ id: string }> };
+    const stored = await db.first<{ slug: string; visibility: string }>(
+      "SELECT slug, visibility FROM projects WHERE slug = 'myorg/newrepo'",
+    );
+    expect(stored).toEqual({ slug: "myorg/newrepo", visibility: "private" });
+
+    const planB = await app.request("/api/v1/ingest/plan", {
+      method: "POST",
+      headers: { authorization: `Bearer ${allowedToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        projectSlug: "MyOrg/NewRepo",
+        jobsetName: "main",
+        commitSha: "sha-3",
+        builds: [
+          {
+            attrPath: "job-b",
+            system: "x86_64-linux",
+            drvPath: "job:gha:12:1:job-b",
+            nixName: "job-b",
+            outputs: [],
+          },
+        ],
+      }),
+    });
+    const dataB = (await planB.json()) as {
+      evaluationId: string;
+      builds: Array<{ id: string; attrPath: string }>;
+    };
+    expect(dataB.evaluationId).toBe(dataA.evaluationId);
+    const jobAId = dataA.builds[0]!.id;
+    const jobBId = dataB.builds.find((b) => b.attrPath === "job-b")!.id;
+
+    // Completing job A while job B is still queued keeps the evaluation running
+    await app.request("/api/v1/ingest/events", {
+      method: "POST",
+      headers: { authorization: `Bearer ${allowedToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        evaluationId: dataA.evaluationId,
+        events: [{ buildId: jobAId, status: "succeeded" }],
+      }),
+    });
+    const completeA = (await (
+      await app.request("/api/v1/ingest/complete", {
+        method: "POST",
+        headers: { authorization: `Bearer ${allowedToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          evaluationId: dataA.evaluationId,
+          buildId: jobAId,
+          status: "succeeded",
+        }),
+      })
+    ).json()) as { evaluation: { status: string } };
+    expect(completeA.evaluation.status).toBe("running");
+
+    // Completing job B finishes the evaluation
+    await app.request("/api/v1/ingest/events", {
+      method: "POST",
+      headers: { authorization: `Bearer ${allowedToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        evaluationId: dataA.evaluationId,
+        events: [{ buildId: jobBId, status: "failed_build" }],
+      }),
+    });
+    const completeB = (await (
+      await app.request("/api/v1/ingest/complete", {
+        method: "POST",
+        headers: { authorization: `Bearer ${allowedToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          evaluationId: dataA.evaluationId,
+          buildId: jobBId,
+          status: "failed",
+        }),
+      })
+    ).json()) as { evaluation: { status: string } };
+    expect(completeB.evaluation.status).toBe("failed");
+
+    // Late job registering onto a terminal evaluation reopens it atomically to running
+    const latePlan = (await (
+      await app.request("/api/v1/ingest/plan", {
+        method: "POST",
+        headers: { authorization: `Bearer ${allowedToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          projectSlug: "MyOrg/NewRepo",
+          jobsetName: "main",
+          commitSha: "sha-3",
+          builds: [
+            {
+              attrPath: "job-c",
+              system: "x86_64-linux",
+              drvPath: "job:gha:12:1:job-c",
+              nixName: "job-c",
+              outputs: [],
+            },
+          ],
+        }),
+      })
+    ).json()) as { evaluation: { status: string; finishedAt: number | null } };
+    expect(latePlan.evaluation.status).toBe("running");
+    expect(latePlan.evaluation.finishedAt).toBeNull();
+  });
+
+  it("rejects claims for cancelled or superseded builds without returning writeCredentials", async () => {
+    clearJwksCache();
+    const { jwksFetch } = await createTestOidcSigner();
+    const db = createNodeSqliteDatabase(":memory:");
+    await runMigrations(db);
+    const project = await upsertProject(db, {
+      slug: "acme/claim-guard",
+      displayName: "acme/claim-guard",
+      forge: "github",
+      repoUrl: "https://github.com/acme/claim-guard",
+    });
+    const jobset = await upsertJobset(db, { projectId: project.id, name: "main" });
+    const { evaluation } = await findOrCreateEvaluation(db, {
+      projectId: project.id,
+      jobsetId: jobset.id,
+      commitSha: "sha-guard",
+    });
+    const [build] = await upsertBuildPlan(db, {
+      evaluationId: evaluation.id,
+      projectId: project.id,
+      jobsetId: jobset.id,
+      trustTier: "trusted_only",
+      builds: [
+        {
+          attrPath: "app",
+          system: "x86_64-linux",
+          drvPath: "/nix/store/app.drv",
+          nixName: "app",
+          outputs: [],
+        },
+      ],
+    });
+    const staleAttempt = await createAttempt(db, { buildId: build!.id, providerId: "p1" });
+    await db.run("UPDATE builds SET status = 'cancelled' WHERE id = ?", [build!.id]);
+    const config = loadServerConfig({
+      UNICI_PUBLIC_BASE_URL: "https://ci.example.com",
+      UNICI_CLAIM_SECRET: "claim-guard-secret",
+    });
+    const app = createGithubIngestRoutes({ db, config, fetchImpl: jwksFetch });
+    const token = await signClaimToken({
+      attemptId: staleAttempt.id,
+      exp: Math.floor(Date.now() / 1000) + 600,
+      secret: "claim-guard-secret",
+    });
+    const cancelledRes = await app.request("/api/v1/attempts/claim", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    expect(cancelledRes.status).toBe(409);
   });
 
   it("clamps pull_request_target to ephemeral_sandboxed and checks all GitHub bindings for prNumber", async () => {

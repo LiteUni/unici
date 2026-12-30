@@ -107,16 +107,28 @@ function mapFailureKindToAttemptStatus(
   return "infra_error";
 }
 
-function buildSubstituterArgs(substituters: readonly string[]): string[] {
-  if (substituters.length === 0) {
-    return [];
-  }
-  for (const url of substituters) {
-    if (url.length === 0 || url.includes(" ") || url.includes("\t") || url.includes("\n")) {
-      throw new Error(`Invalid substituter URL: ${url}`);
+function buildSubstituterArgs(
+  substituters: readonly string[],
+  extraTrustedPublicKeys: readonly string[] = [],
+): string[] {
+  const args: string[] = [];
+  if (substituters.length > 0) {
+    for (const url of substituters) {
+      if (url.length === 0 || url.includes(" ") || url.includes("\t") || url.includes("\n")) {
+        throw new Error(`Invalid substituter URL: ${url}`);
+      }
     }
+    args.push("--option", "extra-substituters", substituters.join(" "));
   }
-  return ["--option", "extra-substituters", substituters.join(" ")];
+  if (extraTrustedPublicKeys.length > 0) {
+    for (const key of extraTrustedPublicKeys) {
+      if (key.length === 0 || key.includes(" ") || key.includes("\t") || key.includes("\n")) {
+        throw new Error(`Invalid trusted public key: ${key}`);
+      }
+    }
+    args.push("--option", "extra-trusted-public-keys", extraTrustedPublicKeys.join(" "));
+  }
+  return args;
 }
 
 function extractStorePaths(stdoutText: string): string[] {
@@ -243,6 +255,17 @@ export async function runAttemptCommand(
     },
   });
 
+  const baselineMetrics = await readMetrics();
+  const initialDiskUsedBytes = baselineMetrics?.diskUsedBytes;
+  const bytesPerGib = 1024 * 1024 * 1024;
+  const computeDiskGrowthGb = (current: CgroupMetrics | undefined): number | undefined => {
+    if (initialDiskUsedBytes === undefined || current?.diskUsedBytes === undefined) {
+      return undefined;
+    }
+    const deltaBytes = current.diskUsedBytes - initialDiskUsedBytes;
+    return deltaBytes > 0 ? Math.ceil(deltaBytes / bytesPerGib) : undefined;
+  };
+
   const heartbeatIntervalMs =
     assignment.heartbeatIntervalSec > 0 ? assignment.heartbeatIntervalSec * 1000 : 0;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -261,7 +284,8 @@ export async function runAttemptCommand(
             token: options.claimToken,
             timestamp: now(),
             memoryMbUsed: currentMetrics?.memoryPeakMb,
-            diskGbUsed: currentMetrics?.diskUsedGb,
+            // Report disk growth relative to attempt start instead of total filesystem usage
+            diskGbUsed: computeDiskGrowthGb(currentMetrics),
           },
           fetchImpl,
           maxRetries: 1,
@@ -280,7 +304,10 @@ export async function runAttemptCommand(
     heartbeatTimer.unref?.();
   }
 
-  const substituterArgs = buildSubstituterArgs(assignment.substituters);
+  const substituterArgs = buildSubstituterArgs(
+    assignment.substituters,
+    assignment.extraTrustedPublicKeys,
+  );
   const flakeRef = options.flakeRef ?? assignment.flakeRef ?? ".";
   let status: RunAttemptResult["status"] = "succeeded";
   let failureKind: FailureKind | null = null;
@@ -292,7 +319,10 @@ export async function runAttemptCommand(
 
   reporter.startTimer();
   try {
+    const isSyntheticFallback =
+      assignment.drvPath.startsWith("fallback:gha:") || assignment.drvPath.startsWith("job:gha:");
     const needsEval =
+      !isSyntheticFallback &&
       !options.targetsFile &&
       (assignment.preEvaluated === false ||
         !assignment.drvPath.endsWith(".drv") ||
@@ -346,68 +376,75 @@ export async function runAttemptCommand(
     }
 
     if (status === "succeeded") {
-      const installable = assignment.drvPath.endsWith(".drv")
-        ? `${assignment.drvPath}^*`
-        : `${flakeRef}#${assignment.attrPath}`;
-      let buildStdout = "";
-      const buildResult = await exec({
-        command: "nix",
-        args: [
-          "build",
-          "--no-link",
-          "--print-out-paths",
-          "--log-format",
-          "internal-json",
-          ...substituterArgs,
-          installable,
-        ],
-        onStdout: (chunk) => {
-          buildStdout += chunk;
-        },
-        onStderr: (chunk) => reporter.pushText(chunk, "stderr"),
-      });
-      metrics = await readMetrics();
-      exitCode = buildResult.exitCode;
-
-      if (buildResult.exitCode !== 0 || buildResult.signal !== null) {
-        failureKind =
-          metrics?.oomKilled === true || buildResult.signal === "SIGKILL"
-            ? "oom"
-            : (classifyNixFailure(reporter.getTailText(), buildResult.exitCode) ?? "drv_failed");
-        status = mapFailureKindToAttemptStatus(failureKind);
-        failureMessage = `nix build exited with code ${buildResult.exitCode ?? buildResult.signal ?? "unknown"}`;
+      if (isSyntheticFallback) {
+        status = "build_error";
+        failureKind = "drv_failed";
+        failureMessage = `Cannot build synthetic derivation ${assignment.drvPath} with nix build; configure a job-level workflow or Nix derivation target`;
+        exitCode = 1;
       } else {
-        const outPaths = extractStorePaths(buildStdout);
-        outputs = outPaths.map((outPath, index) => ({
-          name: index === 0 ? "out" : `out-${index}`,
-          outPath,
-        }));
+        const installable = assignment.drvPath.endsWith(".drv")
+          ? `${assignment.drvPath}^*`
+          : `${flakeRef}#${assignment.attrPath}`;
+        let buildStdout = "";
+        const buildResult = await exec({
+          command: "nix",
+          args: [
+            "build",
+            "--no-link",
+            "--print-out-paths",
+            "--log-format",
+            "internal-json",
+            ...substituterArgs,
+            installable,
+          ],
+          onStdout: (chunk) => {
+            buildStdout += chunk;
+          },
+          onStderr: (chunk) => reporter.pushText(chunk, "stderr"),
+        });
+        metrics = await readMetrics();
+        exitCode = buildResult.exitCode;
 
-        // Never push outputs for untrusted PR attempts even if credentials appear unexpectedly
-        const eligibleWriteCredentials = (assignment.writeCredentials ?? []).filter(
-          (cred) => cred.scope === "main",
-        );
-        if (
-          assignment.trustTier === "trusted_only" &&
-          eligibleWriteCredentials.length > 0 &&
-          outPaths.length > 0
-        ) {
-          for (const credentials of eligibleWriteCredentials) {
-            const pushResult = await pushCacheOutputs({
-              credentials,
-              outPaths,
-              exec,
-              reporter,
-            });
-            if (pushResult.exitCode !== 0 || pushResult.signal !== null) {
-              status = "infra_error";
-              failureKind = "substituter_error";
-              failureMessage = `${credentials.kind} push exited with code ${pushResult.exitCode ?? pushResult.signal ?? "unknown"}`;
-              exitCode = pushResult.exitCode;
-              pushed = false;
-              break;
+        if (buildResult.exitCode !== 0 || buildResult.signal !== null) {
+          failureKind =
+            metrics?.oomKilled === true || buildResult.signal === "SIGKILL"
+              ? "oom"
+              : (classifyNixFailure(reporter.getTailText(), buildResult.exitCode) ?? "drv_failed");
+          status = mapFailureKindToAttemptStatus(failureKind);
+          failureMessage = `nix build exited with code ${buildResult.exitCode ?? buildResult.signal ?? "unknown"}`;
+        } else {
+          const outPaths = extractStorePaths(buildStdout);
+          outputs = outPaths.map((outPath, index) => ({
+            name: index === 0 ? "out" : `out-${index}`,
+            outPath,
+          }));
+
+          // Never push outputs for untrusted PR attempts even if credentials appear unexpectedly
+          const eligibleWriteCredentials = (assignment.writeCredentials ?? []).filter(
+            (cred) => cred.scope === "main",
+          );
+          if (
+            assignment.trustTier === "trusted_only" &&
+            eligibleWriteCredentials.length > 0 &&
+            outPaths.length > 0
+          ) {
+            for (const credentials of eligibleWriteCredentials) {
+              const pushResult = await pushCacheOutputs({
+                credentials,
+                outPaths,
+                exec,
+                reporter,
+              });
+              if (pushResult.exitCode !== 0 || pushResult.signal !== null) {
+                status = "infra_error";
+                failureKind = "substituter_error";
+                failureMessage = `${credentials.kind} push exited with code ${pushResult.exitCode ?? pushResult.signal ?? "unknown"}`;
+                exitCode = pushResult.exitCode;
+                pushed = false;
+                break;
+              }
+              pushed = true;
             }
-            pushed = true;
           }
         }
       }
