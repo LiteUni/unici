@@ -253,4 +253,28 @@ describe("repository hygiene", () => {
 
     expect(violations).toEqual([]);
   });
+
+  it("contains zero GitHub Actions template expressions in node action manifests", () => {
+    const files: string[] = [];
+    walkFiles(repoRoot, files);
+    const hits: string[] = [];
+
+    for (const filePath of files) {
+      const relPath = relative(repoRoot, filePath).replaceAll("\\", "/");
+      const isActionManifest =
+        relPath === "action.yml" ||
+        relPath === "action.yaml" ||
+        relPath.endsWith("/action.yml") ||
+        relPath.endsWith("/action.yaml");
+      if (!isActionManifest) {
+        continue;
+      }
+      const content = readFileSync(filePath, "utf8");
+      if (content.includes("${{")) {
+        hits.push(relPath);
+      }
+    }
+
+    expect(hits).toEqual([]);
+  });
 });

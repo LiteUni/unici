@@ -34,7 +34,7 @@ jobs:
       - run: pnpm run build
       - run: pnpm exec cf deploy --dry-run
       - name: Record unici job status
-        if: always() && vars.UNICI_SERVER_URL != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: always()
         uses: ./status
         with:
           status: ${{ job.status }}
