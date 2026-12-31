@@ -36,7 +36,7 @@ node ./src/cli/index.ts keygen --hostname ci.example.com
 
 All runtime environment variables are parsed and validated by `loadServerConfig` in `src/server/config/config.ts` (`ServerRuntimeEnv`). Storage defaults to D1 on Workers when `LIBSQL_URL` is unset and switches to libSQL when `LIBSQL_URL` is set (`LIBSQL_AUTH_TOKEN` carries credentials separately). GitHub OIDC and webhook ingestion accept pre-registered enabled projects and repositories whose owner appears in `UNICI_ALLOWED_OWNERS` (comma-separated or JSON array, defaulting new auto-registered repositories to private visibility unless confirmed public).
 
-Deploy configuration for Cloudflare Workers lives in `cloudflare.config.ts` and `.github/workflows/deploy.yml`. Deployment runs on `workflow_dispatch` or when repository variable `UNICI_DEPLOY` is `'true'`.
+Deploy configuration for Cloudflare Workers lives in `cloudflare.config.ts` (`pnpm run deploy`), reading `UNICI_WORKER_NAME`, `UNICI_CUSTOM_DOMAIN`, `UNICI_CRON_SCHEDULE`, and `UNICI_D1_NAME` / `UNICI_D1_DATABASE_ID` (when `LIBSQL_URL` is unset).
 
 Nix packaging and the systemd service module live in `flake.nix` and `nix/nixos-module.nix` (`services.unici`).
 
