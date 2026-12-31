@@ -302,7 +302,7 @@ export function createDidResolver(options: {
     }
     const response = await fetchImpl(docUrl, {
       headers: { accept: "application/json" },
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(fetchTimeoutMs),
     });
     if (!response.ok) {

@@ -1,4 +1,5 @@
 import { parseNixLogLine, renderNixLogEvent } from "../../shared/nix-log.ts";
+import { readBoundedBytes } from "../../server/http/body.ts";
 
 export const maxLogChunkBytes = 64 * 1024;
 export const defaultFlushIntervalMs = 2000;
@@ -147,6 +148,47 @@ export async function postJsonWithRetry(params: {
 
 function trimTrailingNewline(line: string): string {
   return line.endsWith("\r") ? line.slice(0, -1) : line;
+}
+
+const maxHttpErrorBodyBytes = 4 * 1024;
+const maxHttpErrorDetailChars = 256;
+const errorTextDecoder = new TextDecoder();
+
+export async function formatHttpErrorMessage(prefix: string, response: Response): Promise<string> {
+  let raw = "";
+  try {
+    const result = await readBoundedBytes(response, maxHttpErrorBodyBytes, "error response");
+    if (result.ok) {
+      raw = errorTextDecoder.decode(result.value);
+    }
+  } catch {
+    raw = "";
+  }
+  let detail = "";
+  const trimmed = raw.trim();
+  if (trimmed.length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === "object" && parsed !== null) {
+        const record = parsed as Record<string, unknown>;
+        if (typeof record.error === "string" && record.error.trim().length > 0) {
+          detail = record.error.trim();
+        } else if (typeof record.message === "string" && record.message.trim().length > 0) {
+          detail = record.message.trim();
+        }
+      }
+    } catch {
+      detail = trimmed;
+    }
+  }
+  const normalized = detail.replaceAll("\r", " ").replaceAll("\n", " ").trim();
+  const truncated =
+    normalized.length > maxHttpErrorDetailChars
+      ? `${normalized.slice(0, maxHttpErrorDetailChars)}...`
+      : normalized;
+  return truncated.length > 0
+    ? `${prefix}: HTTP ${response.status} (${truncated})`
+    : `${prefix}: HTTP ${response.status}`;
 }
 
 export class BatchLogReporter {
@@ -361,7 +403,9 @@ export class BatchLogReporter {
         sleep: this.sleep,
       });
       if (!response.ok) {
-        throw new Error(`Failed to upload ingest log chunk: HTTP ${response.status}`);
+        throw new Error(
+          await formatHttpErrorMessage("Failed to upload ingest log chunk", response),
+        );
       }
       return;
     }
@@ -380,7 +424,7 @@ export class BatchLogReporter {
       sleep: this.sleep,
     });
     if (!response.ok) {
-      throw new Error(`Failed to upload attempt log chunk: HTTP ${response.status}`);
+      throw new Error(await formatHttpErrorMessage("Failed to upload attempt log chunk", response));
     }
   }
 }

@@ -860,6 +860,70 @@ function classifyNixFailure(logText, exitCode) {
 	if (typeof exitCode === "number" && exitCode !== 0) return "drv_failed";
 	return null;
 }
+new TextDecoder();
+function parseContentLength(headerValue) {
+	if (!headerValue) return null;
+	const trimmed = headerValue.trim();
+	if (trimmed.length === 0) return null;
+	for (let i = 0; i < trimmed.length; i += 1) {
+		const code = trimmed.charCodeAt(i);
+		if (code < 48 || code > 57) return null;
+	}
+	const parsed = Number(trimmed);
+	return Number.isSafeInteger(parsed) ? parsed : null;
+}
+async function readBoundedBytes(source, maxBytes, label = "request body") {
+	const declaredLength = parseContentLength(source.headers.get("content-length"));
+	if (declaredLength !== null && declaredLength > maxBytes) return {
+		ok: false,
+		status: 413,
+		error: `${label} exceeds limit of ${maxBytes} bytes`
+	};
+	if (source.body === null) {
+		const buffer = await source.arrayBuffer();
+		if (buffer.byteLength > maxBytes) return {
+			ok: false,
+			status: 413,
+			error: `${label} exceeds limit of ${maxBytes} bytes`
+		};
+		return {
+			ok: true,
+			value: new Uint8Array(buffer)
+		};
+	}
+	const reader = source.body.getReader();
+	const chunks = [];
+	let totalBytes = 0;
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+			totalBytes += value.byteLength;
+			if (totalBytes > maxBytes) {
+				await reader.cancel();
+				return {
+					ok: false,
+					status: 413,
+					error: `${label} exceeds limit of ${maxBytes} bytes`
+				};
+			}
+			chunks.push(value);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	const combined = new Uint8Array(totalBytes);
+	let offset = 0;
+	for (const chunk of chunks) {
+		combined.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return {
+		ok: true,
+		value: combined
+	};
+}
 // src/cli/client/reporter.ts
 const maxLogChunkBytes = 65536;
 const textEncoder = new TextEncoder();
@@ -936,6 +1000,33 @@ async function postJsonWithRetry(params) {
 }
 function trimTrailingNewline(line) {
 	return line.endsWith("\r") ? line.slice(0, -1) : line;
+}
+const maxHttpErrorBodyBytes = 4096;
+const maxHttpErrorDetailChars = 256;
+const errorTextDecoder = new TextDecoder();
+async function formatHttpErrorMessage(prefix, response) {
+	let raw = "";
+	try {
+		const result = await readBoundedBytes(response, maxHttpErrorBodyBytes, "error response");
+		if (result.ok) raw = errorTextDecoder.decode(result.value);
+	} catch {
+		raw = "";
+	}
+	let detail = "";
+	const trimmed = raw.trim();
+	if (trimmed.length > 0) try {
+		const parsed = JSON.parse(trimmed);
+		if (typeof parsed === "object" && parsed !== null) {
+			const record = parsed;
+			if (typeof record.error === "string" && record.error.trim().length > 0) detail = record.error.trim();
+			else if (typeof record.message === "string" && record.message.trim().length > 0) detail = record.message.trim();
+		}
+	} catch {
+		detail = trimmed;
+	}
+	const normalized = detail.replaceAll("\r", " ").replaceAll("\n", " ").trim();
+	const truncated = normalized.length > maxHttpErrorDetailChars ? `${normalized.slice(0, maxHttpErrorDetailChars)}...` : normalized;
+	return truncated.length > 0 ? `${prefix}: HTTP ${response.status} (${truncated})` : `${prefix}: HTTP ${response.status}`;
 }
 var BatchLogReporter = class {
 	target;
@@ -1095,7 +1186,7 @@ var BatchLogReporter = class {
 				retryBaseDelayMs: this.retryBaseDelayMs,
 				sleep: this.sleep
 			});
-			if (!response.ok) throw new Error(`Failed to upload ingest log chunk: HTTP ${response.status}`);
+			if (!response.ok) throw new Error(await formatHttpErrorMessage("Failed to upload ingest log chunk", response));
 			return;
 		}
 		const response = await postJsonWithRetry({
@@ -1111,7 +1202,7 @@ var BatchLogReporter = class {
 			retryBaseDelayMs: this.retryBaseDelayMs,
 			sleep: this.sleep
 		});
-		if (!response.ok) throw new Error(`Failed to upload attempt log chunk: HTTP ${response.status}`);
+		if (!response.ok) throw new Error(await formatHttpErrorMessage("Failed to upload attempt log chunk", response));
 	}
 };
 const trustTierSchema = /* @__PURE__ */ picklist(["trusted_only", "ephemeral_sandboxed"]);
@@ -1250,4 +1341,4 @@ async function inferTrustTier(env = process.env, readFileText = (path) => readFi
 		return "ephemeral_sandboxed";
 	}
 }
-export { BatchLogReporter, actionModeSchema, appendGithubKeyValues, array, boolean, classifyNixFailure, fetchGitHubOidcToken, getActionInput, inferJobsetName, inferPrNumber, inferRunnerSystem, inferTrustTier, ingestPlanBuildSchema, looseObject, maxLogChunkBytes, minLength, normalizeHttpUrl, normalizeJobStatus, optional, parse, pipe, postJsonWithRetry, readActionState, record, safeParse, splitListInput, string, union, writeActionState };
+export { BatchLogReporter, actionModeSchema, appendGithubKeyValues, array, boolean, classifyNixFailure, fetchGitHubOidcToken, formatHttpErrorMessage, getActionInput, inferJobsetName, inferPrNumber, inferRunnerSystem, inferTrustTier, ingestPlanBuildSchema, looseObject, maxLogChunkBytes, minLength, normalizeHttpUrl, normalizeJobStatus, optional, parse, pipe, postJsonWithRetry, readActionState, record, safeParse, splitListInput, string, union, writeActionState };

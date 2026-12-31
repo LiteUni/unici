@@ -172,7 +172,7 @@ export async function fetchGitHubRepoFileText(params: {
   const fetchImpl = params.fetchImpl ?? fetch;
   const response = await fetchImpl(url.toString(), {
     method: "GET",
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(5_000),
     headers: {
       authorization: `Bearer ${params.token}`,
@@ -212,7 +212,7 @@ export async function fetchWorkflowRunTriggerContext(params: {
   const fetchImpl = params.fetchImpl ?? fetch;
   const response = await fetchImpl(`${apiBaseUrl}/repos/${safeRepo}/actions/runs/${safeRunId}`, {
     method: "GET",
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(5_000),
     headers: {
       authorization: `Bearer ${params.token}`,

@@ -3,7 +3,7 @@ import { access, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { actionModeSchema, appendGithubKeyValues, array, boolean, fetchGitHubOidcToken, getActionInput, inferJobsetName, inferPrNumber, inferRunnerSystem, inferTrustTier, ingestPlanBuildSchema, looseObject, minLength, normalizeHttpUrl, optional, parse, pipe, postJsonWithRetry, record, safeParse, splitListInput, string, union, writeActionState } from "./common-8adf5afb.mjs";
+import { actionModeSchema, appendGithubKeyValues, array, boolean, fetchGitHubOidcToken, formatHttpErrorMessage, getActionInput, inferJobsetName, inferPrNumber, inferRunnerSystem, inferTrustTier, ingestPlanBuildSchema, looseObject, minLength, normalizeHttpUrl, optional, parse, pipe, postJsonWithRetry, record, safeParse, splitListInput, string, union, writeActionState } from "./common-106c946b.mjs";
 // src/shared/nix-eval.ts
 const nixEvalJobSchema = looseObject({
 	attr: optional(string()),
@@ -258,7 +258,7 @@ async function runActionMain(deps = {}) {
 		fetchImpl,
 		sleep: deps.sleep
 	});
-	if (!planResponse.ok) throw new Error(`POST /api/v1/ingest/plan failed: HTTP ${planResponse.status}`);
+	if (!planResponse.ok) throw new Error(await formatHttpErrorMessage("POST /api/v1/ingest/plan failed", planResponse));
 	const planPayload = parse(ingestPlanResponseSchema, await planResponse.json());
 	const buildId = syntheticDrvPath !== void 0 ? planPayload.builds?.find((entry) => entry.drvPath === syntheticDrvPath)?.id : void 0;
 	const stateFile = join(env.RUNNER_TEMP ?? tmpdir(), `unici-state-${crypto.randomUUID()}.json`);

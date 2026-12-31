@@ -901,4 +901,122 @@ describe("github OIDC ingest and claim-token routes", () => {
     });
     expect(oversizedChunk.status).toBe(400);
   });
+
+  it("allocates separate evaluations for distinct workflow runs and re-run attempts on the same commit", async () => {
+    clearJwksCache();
+    const { sign, jwksFetch } = await createTestOidcSigner();
+    const db = createNodeSqliteDatabase(":memory:");
+    await runMigrations(db);
+    await upsertProject(db, {
+      slug: "acme/widgets",
+      displayName: "Widgets",
+      forge: "github",
+      repoUrl: "https://github.com/acme/widgets",
+      defaultBranch: "main",
+    });
+    const config = loadServerConfig({
+      UNICI_PUBLIC_BASE_URL: "https://ci.example.com",
+    });
+    const app = createGithubIngestRoutes({ db, config, fetchImpl: jwksFetch });
+
+    const run1Attempt1 = await sign({
+      repository: "acme/widgets",
+      repository_id: "123",
+      run_id: "5001",
+      run_attempt: "1",
+      sha: "sha-shared",
+      event_name: "push",
+      ref: "refs/heads/main",
+      ref_protected: "true",
+    });
+    const run2Attempt1 = await sign({
+      repository: "acme/widgets",
+      repository_id: "123",
+      run_id: "5002",
+      run_attempt: "1",
+      sha: "sha-shared",
+      event_name: "workflow_dispatch",
+      ref: "refs/heads/main",
+      ref_protected: "true",
+    });
+    const run1Attempt2 = await sign({
+      repository: "acme/widgets",
+      repository_id: "123",
+      run_id: "5001",
+      run_attempt: "2",
+      sha: "sha-shared",
+      event_name: "push",
+      ref: "refs/heads/main",
+      ref_protected: "true",
+    });
+
+    const postPlan = async (token: string, jobName: string) => {
+      const resp = await app.request("/api/v1/ingest/plan", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          projectSlug: "acme/widgets",
+          jobsetName: "main",
+          commitSha: "sha-shared",
+          builds: [
+            {
+              attrPath: jobName,
+              system: "x86_64-linux",
+              drvPath: `job:gha:${jobName}`,
+              nixName: jobName,
+              outputs: [],
+            },
+          ],
+        }),
+      });
+      expect([200, 201]).toContain(resp.status);
+      return (await resp.json()) as {
+        evaluationId: string;
+        created: boolean;
+        evaluation: { runSeq: number };
+      };
+    };
+
+    const plan1 = await postPlan(run1Attempt1, "tests");
+    const plan2 = await postPlan(run2Attempt1, "build");
+    const plan2Sibling = await postPlan(run2Attempt1, "lint");
+    const plan3 = await postPlan(run1Attempt2, "tests-rerun");
+
+    expect(plan1.evaluation.runSeq).toBe(1);
+    expect(plan2.evaluation.runSeq).toBe(2);
+    expect(plan2.evaluationId).not.toBe(plan1.evaluationId);
+    expect(plan2Sibling.evaluationId).toBe(plan2.evaluationId);
+    expect(plan3.evaluation.runSeq).toBe(3);
+    expect(plan3.evaluationId).not.toBe(plan1.evaluationId);
+    expect(plan3.evaluationId).not.toBe(plan2.evaluationId);
+
+    const crossEvents = await app.request("/api/v1/ingest/events", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${run2Attempt1}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        evaluationId: plan1.evaluationId,
+        events: [{ stream: "system", failureMessage: "cross-run" }],
+      }),
+    });
+    expect(crossEvents.status).toBe(403);
+
+    const crossComplete = await app.request("/api/v1/ingest/complete", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${run2Attempt1}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        evaluationId: plan1.evaluationId,
+        status: "cancelled",
+      }),
+    });
+    expect(crossComplete.status).toBe(403);
+  });
 });

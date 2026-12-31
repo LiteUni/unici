@@ -18,6 +18,32 @@ async function* chunksOf(items: readonly string[]): AsyncGenerator<string> {
   }
 }
 
+async function runPlanFailure(planResponse: Response) {
+  return runActionMain({
+    env: {
+      INPUT_SERVER: "https://ci.example.com",
+      INPUT_MODE: "job",
+      "INPUT_JOB-NAME": "tests",
+      GITHUB_REPOSITORY: "acme/widgets",
+      GITHUB_SHA: "deadbeef",
+      GITHUB_REF: "refs/heads/main",
+      GITHUB_RUN_ID: "99",
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.example.com/token",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req-tok",
+    },
+    fetchImpl: async (url) => {
+      if (String(url).startsWith("https://oidc.example.com/token")) {
+        return Response.json({ value: "gha-oidc-jwt" });
+      }
+      return planResponse;
+    },
+    writeState: async () => {},
+    appendEnv: async () => {},
+    appendOutput: async () => {},
+    log: () => {},
+  });
+}
+
 describe("GitHub Action main and post", () => {
   it("fetches OIDC JWT, evaluates targets via nix-eval-jobs, posts plan, and writes GITHUB_ENV", async () => {
     const writtenStates = new Map<string, ActionState>();
@@ -494,5 +520,14 @@ describe("GitHub Action main and post", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("includes server error details when /api/v1/ingest/plan fails", async () => {
+    await expect(
+      runPlanFailure(Response.json({ error: "JWT audience mismatch" }, { status: 401 })),
+    ).rejects.toThrow("HTTP 401 (JWT audience mismatch)");
+    await expect(
+      runPlanFailure(new Response("x".repeat(8 * 1024), { status: 401 })),
+    ).rejects.toThrow(/^POST \/api\/v1\/ingest\/plan failed: HTTP 401$/);
   });
 });

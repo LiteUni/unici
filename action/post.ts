@@ -3,6 +3,7 @@ import { access } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import {
   BatchLogReporter,
+  formatHttpErrorMessage,
   maxLogChunkBytes,
   postJsonWithRetry,
 } from "../src/cli/client/reporter.ts";
@@ -238,7 +239,9 @@ export async function runActionPost(deps: ActionPostDeps = {}): Promise<ActionPo
         sleep: deps.sleep,
       });
       if (!eventResponse.ok) {
-        throw new Error(`POST /api/v1/ingest/events failed: HTTP ${eventResponse.status}`);
+        throw new Error(
+          await formatHttpErrorMessage("POST /api/v1/ingest/events failed", eventResponse),
+        );
       }
     } catch (error) {
       if (deferredError === null) {
@@ -262,7 +265,9 @@ export async function runActionPost(deps: ActionPostDeps = {}): Promise<ActionPo
     sleep: deps.sleep,
   });
   if (!completeResponse.ok) {
-    throw new Error(`POST /api/v1/ingest/complete failed: HTTP ${completeResponse.status}`);
+    throw new Error(
+      await formatHttpErrorMessage("POST /api/v1/ingest/complete failed", completeResponse),
+    );
   }
   if (deferredError !== null) {
     throw deferredError;

@@ -277,4 +277,22 @@ describe("repository hygiene", () => {
 
     expect(hits).toEqual([]);
   });
+
+  it("avoids redirect error mode unsupported by default in Cloudflare Workers", () => {
+    const files: string[] = [];
+    walkFiles(join(repoRoot, "src", "server"), files);
+    const hits: string[] = [];
+
+    for (const filePath of files) {
+      if (!filePath.endsWith(".ts")) {
+        continue;
+      }
+      const content = readFileSync(filePath, "utf8");
+      if (content.includes('redirect: "error"')) {
+        hits.push(relative(repoRoot, filePath).replaceAll("\\", "/"));
+      }
+    }
+
+    expect(hits).toEqual([]);
+  });
 });

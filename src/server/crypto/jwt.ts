@@ -251,7 +251,7 @@ async function fetchJwksEntry(
   const fetchPromise = (async (): Promise<CachedJwks> => {
     const response = await fetchImpl(jwksUrl, {
       headers: { accept: "application/json" },
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(defaultJwksFetchTimeoutMs),
     });
     if (!response.ok) {

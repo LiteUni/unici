@@ -2,17 +2,50 @@ import { applyD1Migrations, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import worker, { type CloudflareWorkerEnv } from "../../src/entry/cloudflare.ts";
-import { generateEs256KeyPair } from "../../src/server/crypto/jwt.ts";
+import { clearJwksCache, generateEs256KeyPair } from "../../src/server/crypto/jwt.ts";
+import { encodeBase64Url, encodeJsonBase64Url, encodeUtf8 } from "../../src/shared/encoding.ts";
 
 interface TestWorkerEnv extends CloudflareWorkerEnv {
   DB: D1Database;
   TEST_MIGRATIONS: D1Migration[];
+  TEST_OIDC_ISSUER: string;
+  TEST_OIDC_PRIVATE_JWK: string;
 }
 
 const dummyCtx = {
   waitUntil() {},
   passThroughOnException() {},
 } as unknown as ExecutionContext;
+
+async function signTestOidcToken(params: {
+  privateJwk: JsonWebKey;
+  issuer: string;
+  audience: string;
+  claims: Record<string, unknown>;
+}): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    params.privateJwk,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const header = encodeJsonBase64Url({ alg: "RS256", typ: "JWT", kid: "worker-test-kid" });
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = encodeJsonBase64Url({
+    iss: params.issuer,
+    aud: params.audience,
+    iat: nowSec - 10,
+    exp: nowSec + 300,
+    ...params.claims,
+  });
+  const sig = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    encodeUtf8(`${header}.${payload}`),
+  );
+  return `${header}.${payload}.${encodeBase64Url(new Uint8Array(sig))}`;
+}
 
 describe("cloudflare worker entrypoint", () => {
   it("serves /healthz, /.well-known/did.json, Hydra /, /styles.css, and Spindle /xrpc/_health", async () => {
@@ -80,5 +113,139 @@ describe("cloudflare worker entrypoint", () => {
       { ...workerEnv, UNICI_SPINDLE_ENABLED: "false" },
       dummyCtx,
     );
+  });
+
+  it("verifies GitHub OIDC JWKS over native workerd fetch, blocks JWKS redirects, and handles ingest lifecycle", async () => {
+    clearJwksCache();
+    const baseEnv = env as unknown as TestWorkerEnv;
+    await applyD1Migrations(baseEnv.DB, baseEnv.TEST_MIGRATIONS);
+    const privateJwk = JSON.parse(baseEnv.TEST_OIDC_PRIVATE_JWK) as JsonWebKey;
+    const workerEnv: CloudflareWorkerEnv = {
+      ...baseEnv,
+      UNICI_PUBLIC_BASE_URL: "https://ci.example.com",
+      UNICI_OIDC_ISSUER: baseEnv.TEST_OIDC_ISSUER,
+      UNICI_ALLOWED_OWNERS: "acme",
+      UNICI_SPINDLE_ENABLED: "false",
+    };
+
+    const token = await signTestOidcToken({
+      privateJwk,
+      issuer: baseEnv.TEST_OIDC_ISSUER,
+      audience: "https://ci.example.com",
+      claims: {
+        repository: "acme/worker-test",
+        repository_id: "42",
+        run_id: "7001",
+        run_attempt: "1",
+        sha: "abc123",
+        event_name: "push",
+        ref: "refs/heads/main",
+        ref_protected: "true",
+      },
+    });
+
+    const planResp = await worker.fetch(
+      new Request("https://ci.example.com/api/v1/ingest/plan", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          projectSlug: "acme/worker-test",
+          jobsetName: "main",
+          commitSha: "abc123",
+          builds: [
+            {
+              attrPath: "tests",
+              system: "x86_64-linux",
+              drvPath: "job:gha:7001:1:tests",
+              nixName: "tests",
+              outputs: [],
+            },
+          ],
+        }),
+      }),
+      workerEnv,
+      dummyCtx,
+    );
+    expect(planResp.status).toBe(201);
+    const planBody = (await planResp.json()) as {
+      evaluationId: string;
+      builds: Array<{ id: string }>;
+    };
+    const buildId = planBody.builds[0]!.id;
+
+    const eventsResp = await worker.fetch(
+      new Request("https://ci.example.com/api/v1/ingest/events", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          evaluationId: planBody.evaluationId,
+          events: [{ buildId, status: "succeeded", stream: "system" }],
+        }),
+      }),
+      workerEnv,
+      dummyCtx,
+    );
+    expect(eventsResp.status).toBe(200);
+
+    const completeResp = await worker.fetch(
+      new Request("https://ci.example.com/api/v1/ingest/complete", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          evaluationId: planBody.evaluationId,
+          buildId,
+          status: "succeeded",
+        }),
+      }),
+      workerEnv,
+      dummyCtx,
+    );
+    expect(completeResp.status).toBe(200);
+
+    clearJwksCache();
+    const redirectIssuer = `${baseEnv.TEST_OIDC_ISSUER}/redirect`;
+    const redirectToken = await signTestOidcToken({
+      privateJwk,
+      issuer: redirectIssuer,
+      audience: "https://ci.example.com",
+      claims: {
+        repository: "acme/worker-test",
+        repository_id: "42",
+        run_id: "7002",
+        run_attempt: "1",
+        sha: "def456",
+        event_name: "push",
+        ref: "refs/heads/main",
+        ref_protected: "true",
+      },
+    });
+    const redirectResp = await worker.fetch(
+      new Request("https://ci.example.com/api/v1/ingest/plan", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${redirectToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          projectSlug: "acme/worker-test",
+          jobsetName: "main",
+          commitSha: "def456",
+          builds: [],
+        }),
+      }),
+      { ...workerEnv, UNICI_OIDC_ISSUER: redirectIssuer },
+      dummyCtx,
+    );
+    expect(redirectResp.status).toBe(401);
+    expect(((await redirectResp.json()) as { error: string }).error).toContain("HTTP 302");
   });
 });

@@ -717,8 +717,17 @@ describe("spindle XRPC routes", () => {
       },
     });
     const resolvedKeys = await resolver("did:web:keys.example.com");
-    expect(seenRedirects).toEqual(["error"]);
+    expect(seenRedirects).toEqual(["manual"]);
     expect(resolvedKeys).toHaveLength(1);
+    const redirectResolver = createDidResolver({
+      plcDirectoryUrl: "https://plc.directory",
+      fetchImpl: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://evil.example.com/.well-known/did.json" },
+        }),
+    });
+    await expect(redirectResolver("did:web:redirect.example.com")).rejects.toThrow("HTTP 302");
     const atprotoToken = await signEs256Jwt({
       privateKey: atprotoPair.privateKey,
       issuer: "did:web:keys.example.com",

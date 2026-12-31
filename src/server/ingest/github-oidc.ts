@@ -28,7 +28,6 @@ import {
   appendLogChunksBatch,
   completeAttempt,
   escalateResourceLedger,
-  findOrCreateEvaluation,
   getBuildById,
   getBuildLogBytes,
   getEvaluationLogBytes,
@@ -698,6 +697,156 @@ async function finalizeBuildOrFallback(params: {
   };
 }
 
+async function resolveOidcPlanEvaluation(params: {
+  db: SqlDatabase;
+  projectId: string;
+  jobsetId: string;
+  gitRef: string | null;
+  flakeRef: string | null;
+  trustTier: TrustTier;
+  retry: boolean;
+  oidcBinding: OidcBinding;
+}): Promise<{ evaluation: Evaluation; created: boolean }> {
+  const { db, projectId, jobsetId, gitRef, flakeRef, trustTier, retry, oidcBinding } = params;
+  const findBoundEvaluation = async (): Promise<Evaluation | null> => {
+    const row = await db.first<EvaluationRow>(
+      `SELECT * FROM evaluations
+       WHERE project_id = ? AND commit_sha = ?
+         AND oidc_repository_id = ? AND oidc_run_id = ? AND oidc_run_attempt = ?
+         AND oidc_sha = ? AND oidc_ref = ?
+       ORDER BY run_seq DESC LIMIT 1`,
+      [
+        projectId,
+        oidcBinding.sha,
+        oidcBinding.repositoryId,
+        oidcBinding.runId,
+        oidcBinding.runAttempt,
+        oidcBinding.sha,
+        oidcBinding.ref,
+      ],
+    );
+    return row ? mapEvaluationRow(row) : null;
+  };
+
+  if (!retry) {
+    const bound = await findBoundEvaluation();
+    if (bound) {
+      return { evaluation: bound, created: false };
+    }
+    const unbound = await db.first<EvaluationRow>(
+      `SELECT * FROM evaluations
+       WHERE project_id = ? AND commit_sha = ? AND oidc_run_id IS NULL
+       ORDER BY run_seq DESC LIMIT 1`,
+      [projectId, oidcBinding.sha],
+    );
+    if (
+      unbound &&
+      !(unbound.trust_tier === "trusted_only" && trustTier !== "trusted_only") &&
+      (unbound.git_ref === null || gitRef === null || unbound.git_ref === gitRef)
+    ) {
+      const bindResult = await db.run(
+        `UPDATE evaluations
+         SET oidc_repository_id = ?, oidc_run_id = ?, oidc_run_attempt = ?, oidc_sha = ?, oidc_ref = ?,
+             jobset_id = ?, git_ref = COALESCE(git_ref, ?), flake_ref = COALESCE(flake_ref, ?)
+         WHERE id = ? AND oidc_run_id IS NULL`,
+        [
+          oidcBinding.repositoryId,
+          oidcBinding.runId,
+          oidcBinding.runAttempt,
+          oidcBinding.sha,
+          oidcBinding.ref,
+          jobsetId,
+          gitRef,
+          flakeRef,
+          unbound.id,
+        ],
+      );
+      if (bindResult.changes > 0) {
+        const refreshed = await getEvaluationById(db, unbound.id);
+        if (refreshed) {
+          return { evaluation: refreshed, created: false };
+        }
+      } else {
+        const racedBound = await findBoundEvaluation();
+        if (racedBound) {
+          return { evaluation: racedBound, created: false };
+        }
+      }
+    }
+  }
+
+  // Loop retries concurrent run_seq collisions on UNIQUE(project_id, commit_sha, run_seq)
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const id = crypto.randomUUID();
+    const now = Date.now();
+    const notExistsClause = retry
+      ? ""
+      : `
+       FROM (SELECT 1)
+       WHERE NOT EXISTS (
+         SELECT 1 FROM evaluations
+         WHERE project_id = ? AND commit_sha = ?
+           AND oidc_repository_id = ? AND oidc_run_id = ? AND oidc_run_attempt = ?
+           AND oidc_sha = ? AND oidc_ref = ?
+       )`;
+    const insertSql = `INSERT OR IGNORE INTO evaluations (
+         id, project_id, jobset_id, commit_sha, run_seq, git_ref, flake_ref,
+         status, trust_tier, started_at, created_at,
+         oidc_repository_id, oidc_run_id, oidc_run_attempt, oidc_sha, oidc_ref
+       )
+       SELECT
+         ?, ?, ?, ?,
+         COALESCE((SELECT MAX(run_seq) FROM evaluations WHERE project_id = ? AND commit_sha = ?), 0) + 1,
+         ?, ?, 'pending', ?, ?, ?,
+         ?, ?, ?, ?, ?${notExistsClause}`;
+    const baseParams = [
+      id,
+      projectId,
+      jobsetId,
+      oidcBinding.sha,
+      projectId,
+      oidcBinding.sha,
+      gitRef,
+      flakeRef,
+      trustTier,
+      now,
+      now,
+      oidcBinding.repositoryId,
+      oidcBinding.runId,
+      oidcBinding.runAttempt,
+      oidcBinding.sha,
+      oidcBinding.ref,
+    ];
+    const insertParams = retry
+      ? baseParams
+      : [
+          ...baseParams,
+          projectId,
+          oidcBinding.sha,
+          oidcBinding.repositoryId,
+          oidcBinding.runId,
+          oidcBinding.runAttempt,
+          oidcBinding.sha,
+          oidcBinding.ref,
+        ];
+    const insertResult = await db.run(insertSql, insertParams);
+    if (insertResult.changes > 0) {
+      const inserted = await getEvaluationById(db, id);
+      if (inserted) {
+        return { evaluation: inserted, created: true };
+      }
+    }
+    if (!retry) {
+      const racedBound = await findBoundEvaluation();
+      if (racedBound) {
+        return { evaluation: racedBound, created: false };
+      }
+    }
+  }
+
+  throw new Error("Failed to resolve OIDC evaluation after retrying run_seq collisions");
+}
+
 export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
   const app = new Hono();
 
@@ -733,60 +882,16 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
       defaultBranch: auth.project.defaultBranch,
       requested: body.trustTier,
     });
-    const { evaluation, created } = await findOrCreateEvaluation(deps.db, {
+    const { evaluation, created } = await resolveOidcPlanEvaluation({
+      db: deps.db,
       projectId: auth.project.id,
       jobsetId: jobset.id,
-      commitSha: auth.oidcBinding.sha,
       gitRef: body.gitRef ?? auth.oidcBinding.ref,
       flakeRef: body.flakeRef ?? null,
       trustTier,
       retry: body.retry,
+      oidcBinding: auth.oidcBinding,
     });
-    if (created) {
-      await deps.db.run(
-        `UPDATE evaluations
-         SET oidc_repository_id = ?, oidc_run_id = ?, oidc_run_attempt = ?, oidc_sha = ?, oidc_ref = ?
-         WHERE id = ?`,
-        [
-          auth.oidcBinding.repositoryId,
-          auth.oidcBinding.runId,
-          auth.oidcBinding.runAttempt,
-          auth.oidcBinding.sha,
-          auth.oidcBinding.ref,
-          evaluation.id,
-        ],
-      );
-    } else {
-      const existing = await getEvaluationWithOidc(deps.db, evaluation.id);
-      if (existing?.oidcBinding) {
-        if (!oidcBindingMatches(existing.oidcBinding, auth.oidcBinding)) {
-          return c.json({ error: "evaluation is bound to a different OIDC workflow run" }, 403);
-        }
-      } else {
-        if (evaluation.trustTier === "trusted_only" && trustTier !== "trusted_only") {
-          return c.json({ error: "untrusted workflow cannot bind to trusted evaluation" }, 403);
-        }
-        const bindResult = await deps.db.run(
-          `UPDATE evaluations
-           SET oidc_repository_id = ?, oidc_run_id = ?, oidc_run_attempt = ?, oidc_sha = ?, oidc_ref = ?
-           WHERE id = ? AND oidc_run_id IS NULL`,
-          [
-            auth.oidcBinding.repositoryId,
-            auth.oidcBinding.runId,
-            auth.oidcBinding.runAttempt,
-            auth.oidcBinding.sha,
-            auth.oidcBinding.ref,
-            evaluation.id,
-          ],
-        );
-        if (bindResult.changes === 0) {
-          const rebound = await getEvaluationWithOidc(deps.db, evaluation.id);
-          if (!oidcBindingMatches(rebound?.oidcBinding ?? null, auth.oidcBinding)) {
-            return c.json({ error: "evaluation is bound to a different OIDC workflow run" }, 403);
-          }
-        }
-      }
-    }
     const githubBinding = body.binding?.platform === "github" ? body.binding : undefined;
     // Derive repository, installation, run, and commit bindings strictly from verified OIDC claims
     await addEvalBinding(deps.db, {

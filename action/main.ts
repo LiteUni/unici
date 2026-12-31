@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as v from "valibot";
-import { normalizeHttpUrl, postJsonWithRetry } from "../src/cli/client/reporter.ts";
+import {
+  formatHttpErrorMessage,
+  normalizeHttpUrl,
+  postJsonWithRetry,
+} from "../src/cli/client/reporter.ts";
 import { parseNixEvalJobsOutput, type IngestPlanBuild } from "../src/shared/nix-eval.ts";
 import {
   actionModeSchema,
@@ -278,7 +282,7 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
     sleep: deps.sleep,
   });
   if (!planResponse.ok) {
-    throw new Error(`POST /api/v1/ingest/plan failed: HTTP ${planResponse.status}`);
+    throw new Error(await formatHttpErrorMessage("POST /api/v1/ingest/plan failed", planResponse));
   }
   const planPayload = v.parse(ingestPlanResponseSchema, await planResponse.json());
   const buildId =

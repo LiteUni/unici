@@ -1,7 +1,7 @@
 import { createReadStream } from "node:fs";
 import { access } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { BatchLogReporter, classifyNixFailure, fetchGitHubOidcToken, getActionInput, maxLogChunkBytes, normalizeJobStatus, postJsonWithRetry, readActionState } from "./common-8adf5afb.mjs";
+import { BatchLogReporter, classifyNixFailure, fetchGitHubOidcToken, formatHttpErrorMessage, getActionInput, maxLogChunkBytes, normalizeJobStatus, postJsonWithRetry, readActionState } from "./common-106c946b.mjs";
 // action/post.ts
 const missingStatusMessage = "Job status not reported (add LiteUni/unici/status with if: always() or set UNICI_JOB_STATUS)";
 const statusSeverity = {
@@ -158,7 +158,7 @@ async function runActionPost(deps = {}) {
 			fetchImpl,
 			sleep: deps.sleep
 		});
-		if (!eventResponse.ok) throw new Error(`POST /api/v1/ingest/events failed: HTTP ${eventResponse.status}`);
+		if (!eventResponse.ok) throw new Error(await formatHttpErrorMessage("POST /api/v1/ingest/events failed", eventResponse));
 	} catch (error) {
 		if (deferredError === null) deferredError = error;
 	}
@@ -176,7 +176,7 @@ async function runActionPost(deps = {}) {
 		fetchImpl,
 		sleep: deps.sleep
 	});
-	if (!completeResponse.ok) throw new Error(`POST /api/v1/ingest/complete failed: HTTP ${completeResponse.status}`);
+	if (!completeResponse.ok) throw new Error(await formatHttpErrorMessage("POST /api/v1/ingest/complete failed", completeResponse));
 	if (deferredError !== null) throw deferredError;
 	log(`unici finalized evaluation ${state.evaluationId} as ${status}`);
 	return {
