@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { createNodeSqliteDatabase, runMigrations } from "../../../src/server/db/node-sqlite.ts";
+import {
+  createNodeSqliteDatabase,
+  runMigrations,
+} from "../../../packages/server/src/db/node-sqlite.ts";
 import {
   getProviderCooldown,
   getResourceLedgerEntry,
@@ -7,15 +10,18 @@ import {
   upsertJobset,
   upsertProject,
   findOrCreateEvaluation,
-} from "../../../src/server/db/repository.ts";
-import { ProviderError, type ComputeProvider } from "../../../src/server/providers/provider.ts";
+} from "../../../packages/server/src/db/repository.ts";
+import {
+  ProviderError,
+  type ComputeProvider,
+} from "../../../packages/server/src/providers/provider.ts";
 import {
   computeResourceRequirements,
   defaultProviderCooldownMs,
   dispatchFallback,
   escalateFailureResources,
   selectEligibleProviders,
-} from "../../../src/server/scheduler/router.ts";
+} from "../../../packages/server/src/scheduler/router.ts";
 
 async function setupDb() {
   const db = createNodeSqliteDatabase(":memory:");

@@ -1,12 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { createApp, runMaintenance } from "../../src/server/app.ts";
-import { startNodeServer } from "../../src/entry/node.ts";
-import { createFirnCache } from "../../src/server/caches/firn.ts";
-import { loadServerConfig } from "../../src/server/config/config.ts";
-import { decodeAtprotoEventFrame } from "../../src/server/crypto/cbor.ts";
-import { signClaimToken, signGitHubWebhookPayload } from "../../src/server/crypto/hmac.ts";
-import { clearJwksCache, generateEs256KeyPair, signEs256Jwt } from "../../src/server/crypto/jwt.ts";
-import { createNodeSqliteDatabase, runMigrations } from "../../src/server/db/node-sqlite.ts";
+import { createApp, runMaintenance } from "../../packages/server/src/app.ts";
+import { startNodeServer } from "../../packages/server/src/runtimes/node.ts";
+import { createFirnCache } from "../../packages/server/src/caches/firn.ts";
+import { loadServerConfig } from "../../packages/server/src/config/config.ts";
+import { decodeAtprotoEventFrame } from "../../packages/server/src/crypto/cbor.ts";
+import { signClaimToken, signGitHubWebhookPayload } from "../../packages/server/src/crypto/hmac.ts";
+import {
+  clearJwksCache,
+  generateEs256KeyPair,
+  signEs256Jwt,
+} from "../../packages/server/src/crypto/jwt.ts";
+import {
+  createNodeSqliteDatabase,
+  runMigrations,
+} from "../../packages/server/src/db/node-sqlite.ts";
 import {
   appendLogChunk,
   findOrCreateEvaluation,
@@ -16,14 +23,21 @@ import {
   upsertBuildPlan,
   upsertJobset,
   upsertProject,
-} from "../../src/server/db/repository.ts";
-import { InMemoryLogStreamHub } from "../../src/server/do/log-stream.ts";
-import { clearDidCache, type DidVerificationKey } from "../../src/server/facades/spindle/auth.ts";
-import { clearManifestCache } from "../../src/server/facades/spindle/manifest.ts";
-import { buildPipelineChannelKey } from "../../src/server/facades/spindle/mapping.ts";
-import type { ComputeProvider } from "../../src/server/providers/provider.ts";
-import { encodeBase64Url, encodeJsonBase64Url, encodeUtf8 } from "../../src/shared/encoding.ts";
-import type { SpindleLogFrame } from "../../src/shared/protocol.ts";
+} from "../../packages/server/src/db/repository.ts";
+import { InMemoryLogStreamHub } from "../../packages/server/src/do/log-stream.ts";
+import {
+  clearDidCache,
+  type DidVerificationKey,
+} from "../../packages/server/src/facades/spindle/auth.ts";
+import { clearManifestCache } from "../../packages/server/src/facades/spindle/manifest.ts";
+import { buildPipelineChannelKey } from "../../packages/server/src/facades/spindle/mapping.ts";
+import type { ComputeProvider } from "../../packages/server/src/providers/provider.ts";
+import {
+  encodeBase64Url,
+  encodeJsonBase64Url,
+  encodeUtf8,
+} from "../../packages/shared/src/encoding/encoding.ts";
+import type { SpindleLogFrame } from "../../packages/shared/src/index.ts";
 
 async function createOidcSigner() {
   const pair = await crypto.subtle.generateKey(
@@ -230,7 +244,7 @@ describe("end-to-end server integration", () => {
           }
           return [key];
         },
-        loadStylesheet: () => "body { margin: 0; }",
+        loadSpaHtml: () => '<!doctype html><html><body><div id="root"></div></body></html>',
         loadFallbackPolicy: async () => `
 [fallback]
 enabled = true
@@ -247,14 +261,10 @@ systems = ["aarch64-darwin"]
         ],
       });
 
-      // Health and stylesheet routes carry nosniff header
+      // Health route carries nosniff header
       const healthResp = await app.request("/healthz");
       expect(healthResp.status).toBe(200);
       expect(healthResp.headers.get("x-content-type-options")).toBe("nosniff");
-
-      const cssResp = await app.request("/styles.css");
-      expect(cssResp.status).toBe(200);
-      expect(cssResp.headers.get("content-type")).toContain("text/css");
 
       // GitHub OIDC trusted main-branch plan
       const mainToken = await oidc.sign({
@@ -442,10 +452,13 @@ systems = ["aarch64-darwin"]
       expect(hub.subscriberCount(buildPipelineChannelKey(evalId))).toBe(0);
       expect(closeCalled).toBe(true);
 
-      // Hydra HTML carries CSP permitting same-origin GET filter forms and JSON returns structured eval data
+      // SPA HTML carries the Workbench CSP and JSON returns structured eval data
       const hydraHtmlResp = await app.request("/", { headers: { accept: "text/html" } });
       expect(hydraHtmlResp.status).toBe(200);
-      expect(hydraHtmlResp.headers.get("content-security-policy")).toContain("style-src 'self'");
+      expect(hydraHtmlResp.headers.get("content-security-policy")).toContain("script-src 'self'");
+      expect(hydraHtmlResp.headers.get("content-security-policy")).toContain(
+        "style-src 'self' 'unsafe-inline'",
+      );
       expect(hydraHtmlResp.headers.get("content-security-policy")).toContain("form-action 'self'");
       expect(hydraHtmlResp.headers.get("vary")).toContain("Accept");
 
@@ -471,7 +484,10 @@ systems = ["aarch64-darwin"]
         headers: { accept: "text/html" },
       });
       expect(matrixHtmlResp.status).toBe(200);
-      expect(await matrixHtmlResp.text()).toContain("packages.x86_64-linux.app");
+      expect(await matrixHtmlResp.text()).toContain('<div id="root"></div>');
+      const matrixUiResp = await app.request("/api/v1/ui/jobsets/acme%2Fwidgets/main");
+      expect(matrixUiResp.status).toBe(200);
+      expect(await matrixUiResp.text()).toContain("packages.x86_64-linux.app");
 
       const rawLogResp = await app.request(`/build/${encodeURIComponent(buildId)}/log/raw`);
       expect(rawLogResp.status).toBe(200);

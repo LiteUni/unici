@@ -5,7 +5,7 @@ import {
   matchGitHubWorkflowJob,
   parseGitHubActionsJobDrvPath,
   partitionGitHubJobLogs,
-} from "../../../src/server/facades/github-actions-logs.ts";
+} from "../../../packages/server/src/facades/github-actions-logs.ts";
 
 describe("github actions job log hydrator", () => {
   it("parses job:gha drvPath values including job keys with colons", () => {

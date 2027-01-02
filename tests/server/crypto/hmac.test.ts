@@ -4,7 +4,7 @@ import {
   signGitHubWebhookPayload,
   verifyClaimToken,
   verifyGitHubWebhookSignature,
-} from "../../../src/server/crypto/hmac.ts";
+} from "../../../packages/server/src/crypto/hmac.ts";
 
 describe("hmac", () => {
   it("signs and verifies GitHub webhook signatures", async () => {

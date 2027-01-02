@@ -4,8 +4,8 @@ import {
   createGitHubAppTokenProvider,
   fetchCheckRunAnnotations,
   projectEvaluationChecks,
-} from "../../../src/server/facades/github-checks.ts";
-import type { Build } from "../../../src/shared/protocol.ts";
+} from "../../../packages/server/src/facades/github-checks.ts";
+import type { Build } from "../../../packages/shared/src/index.ts";
 
 function makeBuild(index: number, overrides?: Partial<Build>): Build {
   return {

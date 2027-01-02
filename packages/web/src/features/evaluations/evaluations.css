@@ -1,0 +1,197 @@
+.eval-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--workbench-section-gap);
+  min-width: 0;
+}
+
+.eval-command-bar {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--win-card-stroke-color-default);
+  border-radius: var(--win-corner-radius-overlay);
+  background: var(--win-card-background-fill-color-default);
+}
+
+.eval-error-text {
+  margin: var(--win-space-8) 0 0;
+  padding: var(--win-space-8) var(--win-space-12);
+  border-radius: var(--win-corner-radius-control);
+  background: var(--win-solid-background-fill-color-secondary);
+  border: 1px solid var(--win-divider-stroke-color-default);
+  font-family: var(--win-font-family-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--win-text-fill-color-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.eval-system-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--win-space-8);
+}
+
+.eval-system-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--win-space-8);
+  padding: var(--win-space-4) var(--win-space-12);
+  border-radius: var(--win-corner-radius-control);
+  background: var(--win-card-background-fill-color-default);
+  border: 1px solid var(--win-card-stroke-color-default);
+  font: var(--win-type-caption);
+  color: var(--win-text-fill-color-primary);
+}
+
+.eval-selector-bar {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.eval-selector-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--win-space-8);
+}
+
+.eval-expander {
+  width: 100%;
+}
+
+.eval-expander-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--win-space-12);
+  width: 100%;
+  min-width: 0;
+}
+
+.eval-expander-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--win-space-8);
+  font: var(--win-type-body-strong);
+  color: var(--win-text-fill-color-primary);
+}
+
+.eval-diff-count {
+  font: var(--win-type-caption);
+  font-variant-numeric: tabular-nums;
+  padding: 1px 8px;
+  border-radius: var(--win-corner-radius-control);
+  color: var(--win-text-fill-color-secondary);
+  background: var(--win-system-fill-color-neutral-background);
+}
+
+.eval-diff-count[data-tone="critical"] {
+  color: var(--win-system-fill-color-critical);
+  background: var(--win-system-fill-color-critical-background);
+}
+
+.eval-diff-count[data-tone="caution"] {
+  color: var(--win-system-fill-color-caution);
+  background: var(--win-system-fill-color-caution-background);
+}
+
+.eval-diff-count[data-tone="success"] {
+  color: var(--win-system-fill-color-success);
+  background: var(--win-system-fill-color-success-background);
+}
+
+.eval-diff-count[data-tone="attention"] {
+  color: var(--win-system-fill-color-attention);
+  background: var(--win-system-fill-color-attention-background);
+}
+
+.eval-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--win-space-4);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.eval-sort-btn:hover {
+  color: var(--win-text-fill-color-primary);
+}
+
+.eval-sort-glyph {
+  font-size: 10px;
+}
+
+.eval-workflow-tree {
+  width: 100%;
+  background: var(--win-card-background-fill-color-default);
+  border: 1px solid var(--win-card-stroke-color-default);
+  border-radius: var(--win-corner-radius-overlay);
+  padding: var(--win-space-8);
+}
+
+.eval-tree-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--win-space-8) var(--win-space-12);
+  padding: 2px 0;
+  min-width: 0;
+}
+
+.eval-tree-meta {
+  font: var(--win-type-caption);
+  color: var(--win-text-fill-color-secondary);
+}
+
+.eval-tree-error {
+  width: 100%;
+  margin-top: var(--win-space-4);
+}
+
+.eval-error-inline {
+  color: var(--win-system-fill-color-critical);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.eval-rev-pair {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--win-space-4);
+  font-family: var(--win-font-family-mono);
+  font-size: 12px;
+}
+
+.eval-bindings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: var(--win-space-12);
+}
+
+.eval-binding-value {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--win-space-8);
+}
+
+.eval-inline-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--win-space-4);
+}
+
+@media (max-width: 640px) {
+  .eval-bindings-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

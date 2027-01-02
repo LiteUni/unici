@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { createNodeSqliteDatabase, runMigrations } from "../../../../src/server/db/node-sqlite.ts";
+import {
+  createNodeSqliteDatabase,
+  runMigrations,
+} from "../../../../packages/server/src/db/node-sqlite.ts";
 import {
   getCursor,
   listEvalBindings,
   listJobsetsForProject,
   setCursor,
   upsertProject,
-} from "../../../../src/server/db/repository.ts";
+} from "../../../../packages/server/src/db/repository.ts";
 import {
   buildJetstreamSubscribeUrl,
   createSpindleJetstreamEventHandler,
@@ -17,7 +20,7 @@ import {
   validateJetstreamEndpoint,
   type JetstreamEvent,
   type JetstreamSocketLike,
-} from "../../../../src/server/facades/spindle/jetstream.ts";
+} from "../../../../packages/server/src/facades/spindle/jetstream.ts";
 
 class FakeJetstreamSocket implements JetstreamSocketLike {
   private readonly listeners = {

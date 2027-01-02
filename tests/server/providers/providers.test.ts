@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { normalizeExternalApiBaseUrl } from "../../../src/server/http/url.ts";
-import { buildCnbInlineYaml } from "../../../src/server/providers/cnb.ts";
+import { normalizeExternalApiBaseUrl } from "../../../packages/server/src/http/url.ts";
+import { buildCnbInlineYaml } from "../../../packages/server/src/providers/cnb.ts";
 import {
   createProviderFromConfig,
   createProviderFromServerConfig,
   ProviderError,
   type ProviderDispatchRequest,
-} from "../../../src/server/providers/provider.ts";
+} from "../../../packages/server/src/providers/provider.ts";
 
 const sampleRequest: ProviderDispatchRequest = {
   attemptId: "att-1",

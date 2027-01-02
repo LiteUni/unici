@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { createCachesFromConfig } from "../../../src/server/app.ts";
-import { createAtticCache } from "../../../src/server/caches/attic.ts";
-import { createFirnCache } from "../../../src/server/caches/firn.ts";
-import { createNixHttpCache } from "../../../src/server/caches/nix-http.ts";
-import { loadServerConfig } from "../../../src/server/config/config.ts";
-import { decodeJsonBase64Url } from "../../../src/shared/encoding.ts";
+import { createCachesFromConfig } from "../../../packages/server/src/app.ts";
+import { createAtticCache } from "../../../packages/server/src/caches/attic.ts";
+import { createFirnCache } from "../../../packages/server/src/caches/firn.ts";
+import { createNixHttpCache } from "../../../packages/server/src/caches/nix-http.ts";
+import { loadServerConfig } from "../../../packages/server/src/config/config.ts";
+import { decodeJsonBase64Url } from "../../../packages/shared/src/encoding/encoding.ts";
 
 describe("firn cache adapter", () => {
   it("resolves PR overlay URL before main substituter and keeps PRs strictly read-only", async () => {

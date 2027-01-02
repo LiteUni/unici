@@ -1,0 +1,25 @@
+{
+  "name": "@unici/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@solidjs/router": "^2.0.1",
+    "@solidjs/web": "^2.0.5",
+    "@unici/shared": "workspace:*",
+    "@winonweb/components": "0.1.0-beta.5",
+    "@winonweb/tokens": "0.1.0-beta.5",
+    "solid-js": "^2.0.5",
+    "valibot": "^1.6.0"
+  },
+  "devDependencies": {
+    "@solidjs/vite-plugin": "^3.0.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  }
+}

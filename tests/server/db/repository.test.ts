@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { createLibsqlDatabase } from "../../../src/server/db/libsql.ts";
-import { createNodeSqliteDatabase, runMigrations } from "../../../src/server/db/node-sqlite.ts";
+import { createLibsqlDatabase } from "../../../packages/server/src/db/libsql.ts";
+import {
+  createNodeSqliteDatabase,
+  runMigrations,
+} from "../../../packages/server/src/db/node-sqlite.ts";
 import {
   addEvalBinding,
   appendLogChunk,
@@ -34,9 +37,9 @@ import {
   upsertJobset,
   upsertProject,
   upsertSpindleSecret,
-} from "../../../src/server/db/repository.ts";
-import { decodeUtf8 } from "../../../src/shared/encoding.ts";
-import { toHydraNumericId } from "../../../src/shared/hydra-id.ts";
+} from "../../../packages/server/src/db/repository.ts";
+import { decodeUtf8 } from "../../../packages/shared/src/encoding/encoding.ts";
+import { toHydraNumericId } from "../../../packages/shared/src/nix/hydra-id.ts";
 
 describe("repository", () => {
   it("runs migrations idempotently and manages evaluation, multi-output build DAG, attempts, ledger, logs, cooldowns, and cursors", async () => {

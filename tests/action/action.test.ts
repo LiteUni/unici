@@ -4,11 +4,11 @@ import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
-import { runActionMain } from "../../action/main.ts";
-import { runActionPost } from "../../action/post.ts";
-import { runActionStatus } from "../../action/status.ts";
-import { readActionState, type ActionState } from "../../action/common.ts";
-import { maxLogChunkBytes, utf8ByteLength } from "../../src/cli/client/reporter.ts";
+import { runActionMain } from "../../packages/action/src/main.ts";
+import { runActionPost } from "../../packages/action/src/post.ts";
+import { runActionStatus } from "../../packages/action/src/status.ts";
+import { readActionState, type ActionState } from "../../packages/action/src/common.ts";
+import { maxLogChunkBytes, utf8ByteLength } from "../../packages/shared/src/client/reporter.ts";
 
 const execFileAsync = promisify(execFile);
 

@@ -1,15 +1,18 @@
 import { generateKeyPairSync, sign as nodeSign } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { loadServerConfig } from "../../../../src/server/config/config.ts";
-import { decodeAtprotoEventFrame } from "../../../../src/server/crypto/cbor.ts";
+import { loadServerConfig } from "../../../../packages/server/src/config/config.ts";
+import { decodeAtprotoEventFrame } from "../../../../packages/server/src/crypto/cbor.ts";
 import {
   buildDidWebDocument,
   generateEs256KeyPair,
   signEs256Jwt,
   verifyEs256Jwt,
-} from "../../../../src/server/crypto/jwt.ts";
-import { decryptSpindleSecret } from "../../../../src/server/crypto/secret-box.ts";
-import { createNodeSqliteDatabase, runMigrations } from "../../../../src/server/db/node-sqlite.ts";
+} from "../../../../packages/server/src/crypto/jwt.ts";
+import { decryptSpindleSecret } from "../../../../packages/server/src/crypto/secret-box.ts";
+import {
+  createNodeSqliteDatabase,
+  runMigrations,
+} from "../../../../packages/server/src/db/node-sqlite.ts";
 import {
   addEvalBinding,
   appendLogChunk,
@@ -20,7 +23,7 @@ import {
   upsertBuildPlan,
   upsertJobset,
   upsertProject,
-} from "../../../../src/server/db/repository.ts";
+} from "../../../../packages/server/src/db/repository.ts";
 import {
   LogStreamDO,
   createDurableObjectLogStreamHub,
@@ -28,31 +31,31 @@ import {
   type DurableObjectNamespaceLike,
   type DurableObjectStateLike,
   type WebSocketLike,
-} from "../../../../src/server/do/log-stream.ts";
+} from "../../../../packages/server/src/do/log-stream.ts";
 import {
   clearDidCache,
   createDidResolver,
   resolveDidDocumentUrl,
   validateKnotHostOrDid,
   type DidVerificationKey,
-} from "../../../../src/server/facades/spindle/auth.ts";
+} from "../../../../packages/server/src/facades/spindle/auth.ts";
 import {
   clearManifestCache,
   resolveRepoFromManifest,
-} from "../../../../src/server/facades/spindle/manifest.ts";
+} from "../../../../packages/server/src/facades/spindle/manifest.ts";
 import {
   buildPipelineChannelKey,
   type SpindlePipelineView,
   type SpindleWorkflowDefinitionView,
-} from "../../../../src/server/facades/spindle/mapping.ts";
-import { createSpindleRoutes } from "../../../../src/server/facades/spindle/spindle.ts";
+} from "../../../../packages/server/src/facades/spindle/mapping.ts";
+import { createSpindleRoutes } from "../../../../packages/server/src/facades/spindle/spindle.ts";
 import {
   decodeBase64Url,
   encodeBase58Btc,
   encodeBase64Url,
   encodeJsonBase64Url,
   encodeUtf8,
-} from "../../../../src/shared/encoding.ts";
+} from "../../../../packages/shared/src/encoding/encoding.ts";
 
 const spindleHost = "ci.example.com";
 const spindleDid = `did:web:${spindleHost}`;

@@ -1,13 +1,13 @@
 import { applyD1Migrations, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { createD1Database } from "../../src/server/db/d1.ts";
+import { createD1Database } from "../../packages/server/src/db/d1.ts";
 import {
   getProjectBySlug,
   listSpindleSecrets,
   upsertProject,
   upsertSpindleSecret,
-} from "../../src/server/db/repository.ts";
+} from "../../packages/server/src/db/repository.ts";
 
 interface TestWorkerEnv {
   DB: D1Database;

@@ -3,9 +3,8 @@ import { access, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { actionModeSchema, appendGithubKeyValues, array, fetchGitHubOidcToken, formatHttpErrorMessage, getActionInput, inferJobsetName, inferPrNumber, inferRunnerSystem, inferTrustTier, looseObject, minLength, normalizeHttpUrl, nullable, optional, parse, parseBooleanInput, pipe, postJsonWithRetry, safeParse, splitListInput, string, writeActionState } from "./common-106c946b.mjs";
-import { applyScheduledTargetsOverlay, parseNixEvalJobsOutput } from "./nix-eval-11ef4edc.mjs";
-// action/main.ts
+import { actionModeSchema, appendGithubKeyValues, applyScheduledTargetsOverlay, array, fetchGitHubOidcToken, formatHttpErrorMessage, getActionInput, inferJobsetName, inferPrNumber, inferRunnerSystem, inferTrustTier, looseObject, minLength, normalizeHttpUrl, nullable, optional, parse, parseBooleanInput, parseNixEvalJobsOutput, pipe, postJsonWithRetry, safeParse, splitListInput, string, writeActionState } from "./common-faf66b23.mjs";
+// packages/action/src/main.ts
 const maxFlakeLockBytes = 524288;
 const textEncoder = new TextEncoder();
 const ingestPlanResponseSchema = looseObject({
@@ -205,6 +204,12 @@ async function runActionMain(deps = {}) {
 	const planPayload = parse(ingestPlanResponseSchema, await planResponse.json());
 	const buildId = syntheticDrvPath !== void 0 ? planPayload.builds?.find((entry) => entry.drvPath === syntheticDrvPath)?.id : void 0;
 	const skipStatusDrvPaths = (planPayload.builds ?? []).filter((entry) => entry.currentAttemptId !== null && entry.currentAttemptId !== void 0).map((entry) => entry.drvPath);
+	const skipStatusDrvPathSet = new Set(skipStatusDrvPaths);
+	const targetDerivations = resolvedMode === "nix" ? builds.filter((entry) => !entry.isCached && entry.outputs.length > 0 && !skipStatusDrvPathSet.has(entry.drvPath)).map((entry) => ({
+		drvPath: entry.drvPath,
+		attrPath: entry.attrPath,
+		outPaths: entry.outputs.map((output) => output.outPath)
+	})) : void 0;
 	const stateFile = join(env.RUNNER_TEMP ?? tmpdir(), `unici-state-${crypto.randomUUID()}.json`);
 	await writeState(stateFile, {
 		serverUrl,
@@ -222,6 +227,7 @@ async function runActionMain(deps = {}) {
 		builtOutputsFile,
 		finalize,
 		...skipStatusDrvPaths.length > 0 ? { skipStatusDrvPaths } : {},
+		...targetDerivations !== void 0 ? { targetDerivations } : {},
 		cacheUrls,
 		createdAt: now()
 	});

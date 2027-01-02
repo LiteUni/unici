@@ -1,5 +1,8 @@
+packages:
+  - packages/*
 minimumReleaseAge: 0
 shellEmulator: true
 allowBuilds:
   esbuild: true
+  tsdown: true
   workerd: true

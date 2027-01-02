@@ -1,6 +1,6 @@
 import type { lookup as dnsLookup } from "node:dns";
 import { describe, expect, it } from "vitest";
-import { createSafeDidLookup } from "../../src/entry/node.ts";
+import { createSafeDidLookup } from "../../packages/server/src/runtimes/node.ts";
 
 describe("createSafeDidLookup", () => {
   it("returns address array when options.all is true and single address otherwise", async () => {

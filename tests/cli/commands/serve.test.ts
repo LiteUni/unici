@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { runServeCommand } from "../../../src/cli/commands/serve.ts";
-import { startNodeServer } from "../../../src/entry/node.ts";
+import { runServeCommand } from "../../../packages/cli/src/commands/serve.ts";
+import { startNodeServer } from "../../../packages/server/src/runtimes/node.ts";
 
 describe("runServeCommand", () => {
   it("validates port and publicUrl and delegates to an injected server starter", async () => {
@@ -22,7 +22,7 @@ describe("runServeCommand", () => {
     });
   });
 
-  it("starts the Node server entrypoint, serves /healthz and /styles.css, and shuts down cleanly", async () => {
+  it("starts the Node server entrypoint, serves /healthz, SPA shell, built assets, and overview API, and shuts down cleanly", async () => {
     const handle = await startNodeServer({
       host: "127.0.0.1",
       port: 0,
@@ -34,9 +34,28 @@ describe("runServeCommand", () => {
       expect(healthResponse.status).toBe(200);
       expect(await healthResponse.json()).toEqual({ service: "unici", status: "ok" });
 
-      const cssResponse = await fetch(`http://127.0.0.1:${handle.port}/styles.css`);
-      expect(cssResponse.status).toBe(200);
-      expect(cssResponse.headers.get("content-type")).toContain("text/css");
+      const spaResponse = await fetch(`http://127.0.0.1:${handle.port}/`, {
+        headers: { accept: "text/html" },
+      });
+      expect(spaResponse.status).toBe(200);
+      expect(spaResponse.headers.get("content-type")).toContain("text/html");
+      expect(spaResponse.headers.get("content-security-policy")).toContain("script-src 'self'");
+      const spaHtml = await spaResponse.text();
+      expect(spaHtml).toContain('<div id="root">');
+
+      const scriptMatch = spaHtml.match(/src="(\/assets\/[^"]+\.js)"/);
+      expect(scriptMatch).not.toBeNull();
+      const assetResponse = await fetch(`http://127.0.0.1:${handle.port}${scriptMatch![1]}`);
+      expect(assetResponse.status).toBe(200);
+      expect(assetResponse.headers.get("content-type")).toContain("javascript");
+      expect(assetResponse.headers.get("x-content-type-options")).toBe("nosniff");
+
+      const overviewResponse = await fetch(`http://127.0.0.1:${handle.port}/api/v1/ui/overview`);
+      expect(overviewResponse.status).toBe(200);
+      expect(overviewResponse.headers.get("content-type")).toContain("application/json");
+      expect(await overviewResponse.json()).toMatchObject({
+        instance: { name: "unici" },
+      });
     } finally {
       await handle.close();
     }

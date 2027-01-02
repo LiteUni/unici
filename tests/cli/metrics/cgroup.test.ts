@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readCgroupMetrics } from "../../../src/cli/metrics/cgroup.ts";
+import { readCgroupMetrics } from "../../../packages/cli/src/metrics/cgroup.ts";
 
 describe("readCgroupMetrics", () => {
   it("reads nested cgroup v2 memory.peak, oom_kill events, and disk usage on Linux", async () => {

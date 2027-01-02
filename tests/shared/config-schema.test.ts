@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseUniciToml, UniciConfigError } from "../../src/shared/config-schema.ts";
+import { parseUniciToml, UniciConfigError } from "../../packages/shared/src/config/schema.ts";
 
 describe("parseUniciToml", () => {
   it("parses eval and fallback tables with comments and multiline arrays", () => {

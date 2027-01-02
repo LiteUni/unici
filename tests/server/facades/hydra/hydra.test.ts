@@ -1,6 +1,9 @@
 import * as v from "valibot";
 import { describe, expect, it } from "vitest";
-import { createNodeSqliteDatabase, runMigrations } from "../../../../src/server/db/node-sqlite.ts";
+import {
+  createNodeSqliteDatabase,
+  runMigrations,
+} from "../../../../packages/server/src/db/node-sqlite.ts";
 import {
   appendLogChunk,
   completeAttempt,
@@ -12,14 +15,14 @@ import {
   upsertBuildPlan,
   upsertJobset,
   upsertProject,
-} from "../../../../src/server/db/repository.ts";
+} from "../../../../packages/server/src/db/repository.ts";
 import {
   diffEvaluations,
   diffFlakeLocks,
   toHydraNumericId,
   type FlakeLock,
-} from "../../../../src/server/facades/hydra/diff.ts";
-import { createHydraRoutes } from "../../../../src/server/facades/hydra/hydra.ts";
+} from "../../../../packages/server/src/facades/hydra/diff.ts";
+import { createHydraRoutes } from "../../../../packages/server/src/facades/hydra/hydra.ts";
 import {
   hydraBuildSchema,
   hydraEvalListSchema,
@@ -27,7 +30,7 @@ import {
   hydraJobsetSchema,
   hydraProjectSchema,
   type Evaluation,
-} from "../../../../src/shared/protocol.ts";
+} from "../../../../packages/shared/src/index.ts";
 
 function makeLock(
   rev: string,
@@ -203,7 +206,7 @@ describe("hydra diff utilities", () => {
       ]);
 
       const { loadEvaluationDetail } =
-        await import("../../../../src/server/facades/hydra/queries.ts");
+        await import("../../../../packages/server/src/facades/hydra/queries.ts");
       const detail = await loadEvaluationDetail(db, eval2.evaluation.id);
       const diff = diffEvaluations(detail!.previousBuilds, detail!.builds);
 
@@ -304,10 +307,12 @@ describe("hydra diff utilities", () => {
       await onBuildTerminal(db, { buildId: builds[0]!.id, status: "failed_build" });
 
       const app = createHydraRoutes({ db });
-      const html = await (await app.request(`/eval/${eval1.evaluation.id}`)).text();
-      expect(html).not.toContain("No builds were planned for this evaluation.");
-      expect(html).toContain(">Failing<");
-      expect(html).toContain("packages.x86_64-linux.broken");
+      const res = await app.request(`/eval/${eval1.evaluation.id}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("text/html");
+      expect(res.headers.get("vary")).toBe("Accept");
+      const html = await res.text();
+      expect(html).toContain('<div id="root"></div>');
     } finally {
       db.close();
     }
@@ -315,7 +320,7 @@ describe("hydra diff utilities", () => {
 });
 
 describe("hydra routes", () => {
-  it("renders a real empty dashboard without dummy projects", async () => {
+  it("serves SPA shell HTML on / with Vary: Accept and empty JSON dashboard data", async () => {
     const db = createNodeSqliteDatabase(":memory:");
     try {
       await runMigrations(db);
@@ -324,10 +329,15 @@ describe("hydra routes", () => {
       expect(res.status).toBe(200);
       expect(res.headers.get("content-type")).toContain("text/html");
       expect(res.headers.get("vary")).toBe("Accept");
-      const html = await res.text();
-      expect(html).toContain("No projects configured yet");
-      expect(html).toContain("/api/v1/ingest/plan");
-      expect(html).not.toContain("acme/widgets");
+      expect(await res.text()).toContain('<div id="root"></div>');
+
+      const jsonRes = await app.request("/?format=json");
+      expect(jsonRes.status).toBe(200);
+      expect(await jsonRes.json()).toEqual({
+        projects: [],
+        recentEvaluations: [],
+        activeAttempts: [],
+      });
     } finally {
       db.close();
     }
@@ -529,10 +539,9 @@ describe("hydra routes", () => {
       expect((evalBody.flakeLockDiff as { updated: unknown[] }).updated).toHaveLength(1);
 
       const evalHtmlRes = await app.request(`/eval/${eval2.evaluation.id}`);
-      const evalHtml = await evalHtmlRes.text();
-      expect(evalHtml).toContain("flake.lock input changes");
-      expect(evalHtml).toContain("rev11111111");
-      expect(evalHtml).toContain("rev22222222");
+      expect(evalHtmlRes.status).toBe(200);
+      expect(evalHtmlRes.headers.get("vary")).toBe("Accept");
+      expect(await evalHtmlRes.text()).toContain('<div id="root"></div>');
 
       const buildJsonRes = await app.request(`/build/${build1.id}?format=json`);
       expect(buildJsonRes.status).toBe(200);
@@ -544,16 +553,9 @@ describe("hydra routes", () => {
       expect(parsedBuild.buildoutputs.dev?.path).toBe("/nix/store/aaa-cli-dev");
 
       const buildHtmlRes = await app.request(`/build/${build1.id}`);
-      const buildHtml = await buildHtmlRes.text();
-      expect(buildHtml).toContain("Attempt #1");
-      expect(buildHtml).toContain("Attempt #2");
-      expect(buildHtml).toContain("Cross-cloud fallback");
-      expect(buildHtml).toContain("Runner lost");
-      expect(buildHtml).toContain("github-actions");
-      expect(buildHtml).toContain("cnb");
-      expect(buildHtml).toContain("8192 MB");
-      expect(buildHtml).toContain("60 GB");
-      expect(buildHtml).toContain("building &#39;/nix/store/aaa-cli.drv&#39;...");
+      expect(buildHtmlRes.status).toBe(200);
+      expect(buildHtmlRes.headers.get("vary")).toBe("Accept");
+      expect(await buildHtmlRes.text()).toContain('<div id="root"></div>');
 
       const latestJson = await app.request(
         "/job/acme%2Fwidgets/main/packages.x86_64-linux.cli/latest",
@@ -579,10 +581,11 @@ describe("hydra routes", () => {
         "/nix/store/aaa-cli.drv",
       );
 
-      const dashHtml = await (await app.request("/")).text();
-      expect(dashHtml).toContain("Active build attempts");
-      expect(dashHtml).toContain("Fallback");
-      expect(dashHtml).toContain("codemagic-fallback-2");
+      const dashJson = (await (await app.request("/?format=json")).json()) as {
+        activeAttempts: Array<{ runnerName?: string; attemptNo: number }>;
+      };
+      expect(dashJson.activeAttempts.length).toBeGreaterThanOrEqual(1);
+      expect(dashJson.activeAttempts[0]?.attemptNo).toBe(2);
     } finally {
       db.close();
     }
@@ -720,20 +723,20 @@ describe("hydra routes", () => {
 
       const dashHtml = await (await app.request("/")).text();
       expect(dashHtml).not.toContain(evilProjectName);
-      expect(dashHtml).toContain("&lt;script&gt;alert(&quot;proj&quot;)&lt;/script&gt;");
+      expect(dashHtml).toContain('<div id="root"></div>');
 
       const projHtml = await (await app.request("/project/evil-org%2Frepo")).text();
       expect(projHtml).not.toContain(`href="javascript:`);
       expect(projHtml).not.toContain("<b>desc</b>");
-      expect(projHtml).toContain("&lt;b&gt;desc&lt;/b&gt;");
 
       const buildHtml = await (await app.request(`/build/${build.id}`)).text();
       expect(buildHtml).not.toContain("<img src=x");
       expect(buildHtml).not.toContain("<svg onload=");
       expect(buildHtml).not.toContain(evilFailure);
-      expect(buildHtml).toContain("&lt;img src=x onerror=alert(&quot;attr&quot;)&gt;");
-      expect(buildHtml).toContain("&lt;svg onload=alert(&quot;log&quot;)&gt;&lt;/svg&gt;");
-      expect(buildHtml).toContain("&lt;script&gt;alert(&quot;fail&quot;)&lt;/script&gt;");
+
+      const buildJsonRes = await app.request(`/build/${build.id}?format=json`);
+      expect(buildJsonRes.headers.get("content-type")).toContain("application/json");
+      expect(buildJsonRes.headers.get("vary")).toBe("Accept");
     } finally {
       db.close();
     }
@@ -774,6 +777,10 @@ describe("hydra routes", () => {
       await appendLogChunk(db, { buildId: build!.id, payload: "TOP_SECRET_TOKEN" });
 
       const app = createHydraRoutes({ db });
+
+      const dashJson = await (await app.request("/?format=json")).text();
+      expect(dashJson).not.toContain("acme/secret");
+      expect(dashJson).not.toContain(evaluation.evaluation.id);
       const dashHtml = await (await app.request("/")).text();
       expect(dashHtml).not.toContain("acme/secret");
       expect(dashHtml).not.toContain(evaluation.evaluation.id);

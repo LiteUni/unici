@@ -1,0 +1,27 @@
+{
+  "name": "@unici/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./node": "./src/runtimes/node.ts",
+    "./cloudflare": "./src/runtimes/cloudflare.ts",
+    "./web": "./src/runtimes/web.ts",
+    "./*": "./src/*.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.2.0",
+    "@libsql/hrana-client": "^0.10.0",
+    "@unici/shared": "workspace:*",
+    "hono": "^5.0.5",
+    "valibot": "^1.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}

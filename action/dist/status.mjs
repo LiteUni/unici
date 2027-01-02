@@ -1,6 +1,6 @@
 import { pathToFileURL } from "node:url";
-import { appendGithubKeyValues, getActionInput, normalizeJobStatus, readActionState, writeActionState } from "./common-106c946b.mjs";
-// action/status.ts
+import { appendGithubKeyValues, getActionInput, normalizeJobStatus, readActionState, writeActionState } from "./common-faf66b23.mjs";
+// packages/action/src/status.ts
 async function runActionStatus(deps = {}) {
 	const env = deps.env ?? process.env;
 	const readState = deps.readState ?? readActionState;

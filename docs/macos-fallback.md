@@ -24,19 +24,19 @@ Point the webhook URL to `https://<your-unici-host>/api/v1/webhooks/github` and 
 
 ## 2. Configure the server
 
-Set these environment variables (parsed by `loadServerConfig` in `src/server/config/config.ts`):
+Set these environment variables (parsed by `loadServerConfig` in `packages/server/src/config/config.ts`):
 
 - `UNICI_PUBLIC_BASE_URL`: public base URL of your `unici` server.
 - `UNICI_ALLOWED_OWNERS`: comma-separated list or JSON array of allowed GitHub owners.
 - `UNICI_GITHUB_APP_ID`: GitHub App numeric ID.
 - `UNICI_GITHUB_APP_PRIVATE_KEY`: GitHub App PEM private key (`\n` escapes are normalized).
-- `UNICI_GITHUB_INSTALLATION_ID`: optional default installation ID for single-account setups. Leave unset for multi-account setups so `unici` uses each webhook/binding installation ID or queries `GET /repos/{owner}/{repo}/installation` via `resolveRepoInstallationId` (`src/server/facades/github-checks.ts`).
+- `UNICI_GITHUB_INSTALLATION_ID`: optional default installation ID for single-account setups. Leave unset for multi-account setups so `unici` uses each webhook/binding installation ID or queries `GET /repos/{owner}/{repo}/installation` via `resolveRepoInstallationId` (`packages/server/src/facades/github-checks.ts`).
 - `UNICI_GITHUB_WEBHOOK_SECRET`: secret configured on the GitHub App webhook.
 - `UNICI_CLAIM_SECRET`: HMAC secret used to sign worker claim tokens (generate with `unici keygen`).
 
 Configure cloud providers via `UNICI_PROVIDERS_JSON` and supply their token env vars alongside the deployment (for Workers deployments via workflow, pass provider tokens through `UNICI_EXTRA_SECRETS_JSON`; for NixOS or container deployments, use secret env files).
 
-Each entry matches `providerConfigSchema` (`src/server/config/config.ts`). Set `projects` (or `metadata.projects` as a comma-separated fallback) to scope a provider to specific repositories, or set `["*"]` to allow every repository admitted by `UNICI_ALLOWED_OWNERS`. When using a shared runner repository containing `.circleci/config.yml` and `codemagic.yaml`, set `metadata.runnerBranch` (for example `"master"`) so dispatches run the runner workflow from that branch while checking out the target repository and commit from `UNICI_PROJECT_SLUG` and `UNICI_COMMIT_SHA`.
+Each entry matches `providerConfigSchema` (`packages/server/src/config/config.ts`). Set `projects` (or `metadata.projects` as a comma-separated fallback) to scope a provider to specific repositories, or set `["*"]` to allow every repository admitted by `UNICI_ALLOWED_OWNERS`. When using a shared runner repository containing `.circleci/config.yml` and `codemagic.yaml`, set `metadata.runnerBranch` (for example `"master"`) so dispatches run the runner workflow from that branch while checking out the target repository and commit from `UNICI_PROJECT_SLUG` and `UNICI_COMMIT_SHA`.
 
 ```json
 [
@@ -78,7 +78,7 @@ Provider APIs receive `UNICI_SERVER_URL`, `UNICI_ATTEMPT_ID`, `UNICI_CLAIM_TOKEN
 
 ## 3. Add `.unici.toml` to each repository
 
-Schema validation lives in `parseUniciToml` (`src/shared/config-schema.ts`).
+Schema validation lives in `parseUniciToml` (`packages/shared/src/config/schema.ts`).
 
 ### Nix flake repository
 
@@ -115,7 +115,7 @@ This repository provides shared runner definitions that check out `UNICI_PROJECT
 
 ## Troubleshooting
 
-- **Repository default branch treated as sandboxed**: `confirmGitHubRepoMetadata` (`src/server/ingest/github-projects.ts`) confirms `default_branch` via the GitHub REST API before `deriveOidcTrustTier` runs (`src/server/ingest/github-oidc.ts`). Verified webhooks also update `default_branch_confirmed` via `updateProjectDefaultBranch` (`src/server/db/repository.ts`). For private repositories, ensure `UNICI_GITHUB_APP_ID` and `UNICI_GITHUB_APP_PRIVATE_KEY` are configured.
-- **No eligible provider**: Check `projects` scoping (or `["*"]`), `systems`, `trustTiers`, and `provider_cooldowns` rows (`selectEligibleProviders` in `src/server/scheduler/router.ts`).
-- **Synthetic fallback fails immediately**: Verify the repository either contains `flake.nix` or sets `[fallback].command` in `.unici.toml` (`runSyntheticFallbackAttempt` in `src/cli/commands/run-attempt.ts`).
-- **Tangled repo rejected by Spindle allowlist**: `UNICI_SPINDLE_ALLOWED_DIDS` accepts either the repo DID itself or the owner DID when the owner's PDS publishes a reciprocal `org.tangled.repo.declaration` record pointing to that repo DID (`verifyOwnerRepoDeclaration` in `src/server/facades/spindle/manifest.ts`).
+- **Repository default branch treated as sandboxed**: `confirmGitHubRepoMetadata` (`packages/server/src/ingest/github-projects.ts`) confirms `default_branch` via the GitHub REST API before `deriveOidcTrustTier` runs (`packages/server/src/ingest/github-oidc.ts`). Verified webhooks also update `default_branch_confirmed` via `updateProjectDefaultBranch` (`packages/server/src/db/repository.ts`). For private repositories, ensure `UNICI_GITHUB_APP_ID` and `UNICI_GITHUB_APP_PRIVATE_KEY` are configured.
+- **No eligible provider**: Check `projects` scoping (or `["*"]`), `systems`, `trustTiers`, and `provider_cooldowns` rows (`selectEligibleProviders` in `packages/server/src/scheduler/router.ts`).
+- **Synthetic fallback fails immediately**: Verify the repository either contains `flake.nix` or sets `[fallback].command` in `.unici.toml` (`runSyntheticFallbackAttempt` in `packages/cli/src/commands/run-attempt/nix-build.ts`).
+- **Tangled repo rejected by Spindle allowlist**: `UNICI_SPINDLE_ALLOWED_DIDS` accepts either the repo DID itself or the owner DID when the owner's PDS publishes a reciprocal `org.tangled.repo.declaration` record pointing to that repo DID (`verifyOwnerRepoDeclaration` in `packages/server/src/facades/spindle/manifest.ts`).

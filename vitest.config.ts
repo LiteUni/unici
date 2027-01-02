@@ -9,7 +9,7 @@ const jwksServerKey = Symbol.for("unici.testJwksServer");
 
 export default defineConfig(async () => {
   const migrationsPath = fileURLToPath(new URL("./migrations", import.meta.url));
-  const publicPath = fileURLToPath(new URL("./public", import.meta.url));
+  const publicPath = fileURLToPath(new URL("./packages/web/dist", import.meta.url));
   const migrations = await readD1Migrations(migrationsPath);
 
   const globalSlots = globalThis as Record<symbol, Server | undefined>;

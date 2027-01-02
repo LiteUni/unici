@@ -5,7 +5,7 @@ import {
   encodeBase64Url,
   encodeJsonBase64Url,
   encodeUtf8,
-} from "../../../src/shared/encoding.ts";
+} from "../../../packages/shared/src/encoding/encoding.ts";
 import {
   buildDidWebDocument,
   clearJwksCache,
@@ -15,7 +15,7 @@ import {
   verifyEs256Jwt,
   verifyRs256Jwt,
   verifyRs256JwtWithJwk,
-} from "../../../src/server/crypto/jwt.ts";
+} from "../../../packages/server/src/crypto/jwt.ts";
 
 function derToPem(label: string, bytes: ArrayBuffer): string {
   const b64 = encodeBase64(new Uint8Array(bytes));

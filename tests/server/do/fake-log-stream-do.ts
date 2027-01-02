@@ -5,7 +5,7 @@ import {
   type DurableObjectNamespaceLike,
   type DurableObjectStateLike,
   type WebSocketLike,
-} from "../../../src/server/do/log-stream.ts";
+} from "../../../packages/server/src/do/log-stream.ts";
 
 export class FakeWebSocket implements WebSocketLike {
   readonly sent: Array<string | Uint8Array> = [];

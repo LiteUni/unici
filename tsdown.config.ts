@@ -2,9 +2,9 @@ import { defineConfig } from "tsdown";
 
 export default defineConfig({
   entry: {
-    main: "action/main.ts",
-    post: "action/post.ts",
-    status: "action/status.ts",
+    main: "packages/action/src/main.ts",
+    post: "packages/action/src/post.ts",
+    status: "packages/action/src/status.ts",
   },
   outDir: "action/dist",
   format: ["esm"],
@@ -12,7 +12,7 @@ export default defineConfig({
   target: "node24",
   clean: true,
   deps: {
-    alwaysBundle: ["valibot"],
+    alwaysBundle: ["valibot", "@unici/shared"],
   },
   outExtensions: () => ({ js: ".mjs" }),
 });

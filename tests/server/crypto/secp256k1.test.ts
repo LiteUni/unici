@@ -4,15 +4,15 @@ import {
   decodeSecp256k1Signature,
   decompressSecp256k1PublicKey,
   verifySecp256k1Sha256,
-} from "../../../src/server/crypto/secp256k1.ts";
-import { verifyEs256kJwt } from "../../../src/server/crypto/jwt.ts";
+} from "../../../packages/server/src/crypto/secp256k1.ts";
+import { verifyEs256kJwt } from "../../../packages/server/src/crypto/jwt.ts";
 import {
   decodeBase64Url,
   encodeBase58Btc,
   encodeBase64Url,
   encodeJsonBase64Url,
   encodeUtf8,
-} from "../../../src/shared/encoding.ts";
+} from "../../../packages/shared/src/encoding/encoding.ts";
 
 function exportSecp256k1Keys() {
   const pair = generateKeyPairSync("ec", { namedCurve: "secp256k1" });

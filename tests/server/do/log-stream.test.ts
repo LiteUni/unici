@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { decodeAtprotoEventFrame } from "../../../src/server/crypto/cbor.ts";
-import { InMemoryLogStreamHub } from "../../../src/server/do/log-stream.ts";
-import type { SpindleLogFrame } from "../../../src/shared/protocol.ts";
+import { decodeAtprotoEventFrame } from "../../../packages/server/src/crypto/cbor.ts";
+import { InMemoryLogStreamHub } from "../../../packages/server/src/do/log-stream.ts";
+import type { SpindleLogFrame } from "../../../packages/shared/src/index.ts";
 import { createFakeLogStreamDoHarness } from "./fake-log-stream-do.ts";
 
 function decodeCborFrame(entry: string | Uint8Array) {

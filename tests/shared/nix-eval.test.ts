@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { applyScheduledTargetsOverlay, parseNixEvalJobsOutput } from "../../src/shared/nix-eval.ts";
+import {
+  applyScheduledTargetsOverlay,
+  parseNixEvalJobsOutput,
+} from "../../packages/shared/src/nix/eval.ts";
 
 describe("parseNixEvalJobsOutput", () => {
   it("parses nix-eval-jobs JSONL output including cache status and constituents", () => {

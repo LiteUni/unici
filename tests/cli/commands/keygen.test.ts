@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { runKeygenCommand } from "../../../src/cli/commands/keygen.ts";
+import { runKeygenCommand } from "../../../packages/cli/src/commands/keygen.ts";
 import {
   importEs256PrivateKey,
   signEs256Jwt,
   verifyEs256Jwt,
-} from "../../../src/server/crypto/jwt.ts";
+} from "../../../packages/server/src/crypto/jwt.ts";
 
 describe("runKeygenCommand", () => {
   it("generates an importable P-256 PEM private key, did identity, and claim secret", async () => {

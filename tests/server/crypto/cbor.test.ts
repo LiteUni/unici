@@ -4,8 +4,8 @@ import {
   decodeDagCbor,
   encodeAtprotoEventFrame,
   encodeDagCbor,
-} from "../../../src/server/crypto/cbor.ts";
-import { encodeHex } from "../../../src/shared/encoding.ts";
+} from "../../../packages/server/src/crypto/cbor.ts";
+import { encodeHex } from "../../../packages/shared/src/encoding/encoding.ts";
 
 describe("DAG-CBOR codec", () => {
   it("sorts map keys by UTF-8 byte length then lexicographical order", () => {

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { classifyNixFailure, parseNixLogLine, renderNixLogLine } from "../../src/shared/nix-log.ts";
+import {
+  classifyNixFailure,
+  parseNixLogLine,
+  renderNixLogLine,
+} from "../../packages/shared/src/nix/log.ts";
 
 describe("nix-log", () => {
   it("parses and renders @nix internal-json events", () => {

@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { runAttemptCommand, type ExecCommandInput } from "../../../src/cli/commands/run-attempt.ts";
+import {
+  runAttemptCommand,
+  type ExecCommandInput,
+} from "../../../packages/cli/src/commands/run-attempt.ts";
 
 function makeClaimResponse(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {

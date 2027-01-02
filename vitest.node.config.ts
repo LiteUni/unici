@@ -10,6 +10,7 @@ export default defineConfig({
       "tests/entry/**/*.test.ts",
       "tests/cli/**/*.test.ts",
       "tests/action/**/*.test.ts",
+      "tests/web/**/*.test.ts",
     ],
   },
 });

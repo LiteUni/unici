@@ -4,6 +4,7 @@ devenv.local.yaml
 node_modules
 .cloudflare
 /dist
+packages/web/dist
 .vitest
 .env
 .env.local

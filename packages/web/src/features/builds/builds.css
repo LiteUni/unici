@@ -1,0 +1,187 @@
+.build-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--workbench-section-gap);
+  min-width: 0;
+}
+
+.build-command-bar {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--win-card-stroke-color-default);
+  border-radius: var(--win-corner-radius-overlay);
+  background: var(--win-card-background-fill-color-default);
+}
+
+.build-log-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--win-space-12);
+  min-width: 0;
+}
+
+.build-log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--win-space-12);
+  min-width: 0;
+}
+
+.build-log-search-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--win-space-12);
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.build-log-search-box {
+  flex: 1 1 220px;
+  max-width: 340px;
+  min-width: 180px;
+}
+
+.build-log-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--win-space-8);
+}
+
+.build-stream-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--win-space-8);
+  font: var(--win-type-caption);
+  color: var(--win-text-fill-color-secondary);
+}
+
+.build-stream-ring {
+  width: 16px;
+  height: 16px;
+}
+
+.build-log-console {
+  background: var(--win-solid-background-fill-color-secondary);
+  border: 1px solid var(--win-card-stroke-color-default);
+  border-radius: var(--win-corner-radius-overlay);
+  font-family: var(--win-font-family-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow: auto;
+  max-height: 62vh;
+  min-height: 180px;
+  padding: var(--win-space-8) 0;
+  color: var(--win-text-fill-color-primary);
+}
+
+.build-log-line {
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr);
+  gap: var(--win-space-12);
+  padding: 1px var(--win-space-12);
+  white-space: pre;
+  min-width: max-content;
+}
+
+.build-log-console[data-wrap="true"] .build-log-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.build-log-line-num {
+  color: var(--win-text-fill-color-tertiary);
+  text-align: end;
+  user-select: text;
+  font-variant-numeric: tabular-nums;
+}
+
+.build-log-line-text {
+  user-select: text;
+}
+
+.build-log-line[data-stream="stderr"] {
+  background: var(--win-system-fill-color-critical-background);
+  color: var(--win-system-fill-color-critical);
+}
+
+.build-log-line[data-stream="system"] {
+  color: var(--win-text-fill-color-secondary);
+}
+
+.build-log-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--win-space-8);
+  font: var(--win-type-caption);
+  color: var(--win-text-fill-color-secondary);
+}
+
+.build-attempts-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--win-space-12);
+}
+
+.build-attempt-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--win-space-12);
+  padding: var(--win-space-16);
+  background: var(--win-card-background-fill-color-default);
+  border: 1px solid var(--win-card-stroke-color-default);
+  border-radius: var(--win-corner-radius-overlay);
+  min-width: 0;
+}
+
+.build-attempt-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--win-space-8) var(--win-space-16);
+}
+
+.build-attempt-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--win-space-8);
+  font: var(--win-type-body-strong);
+  color: var(--win-text-fill-color-primary);
+}
+
+.build-attempt-error {
+  margin: var(--win-space-4) 0 0;
+  font-family: var(--win-font-family-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.build-inline-copy {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--win-space-4);
+}
+
+@media (max-width: 640px) {
+  .build-log-search-box {
+    max-width: none;
+    min-width: 0;
+    flex: 1 1 100%;
+  }
+
+  .build-log-line {
+    grid-template-columns: 44px minmax(0, 1fr);
+    gap: var(--win-space-8);
+    padding: 1px var(--win-space-8);
+  }
+}

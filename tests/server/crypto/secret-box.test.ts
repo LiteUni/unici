@@ -3,7 +3,7 @@ import {
   decryptSpindleSecret,
   encryptSpindleSecret,
   resolveSpindleSecretMaster,
-} from "../../../src/server/crypto/secret-box.ts";
+} from "../../../packages/server/src/crypto/secret-box.ts";
 
 describe("spindle secret-box", () => {
   it("encrypts with unique 96-bit IVs and binds AAD to (repoDid, secretKey)", async () => {

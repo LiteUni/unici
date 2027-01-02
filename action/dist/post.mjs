@@ -1,9 +1,8 @@
 import { createReadStream } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { BatchLogReporter, classifyNixFailure, fetchGitHubOidcToken, formatHttpErrorMessage, getActionInput, maxLogChunkBytes, normalizeJobStatus, postJsonWithRetry, readActionState } from "./common-106c946b.mjs";
-import { parseNixEvalJobsOutput } from "./nix-eval-11ef4edc.mjs";
-// action/post.ts
+import { BatchLogReporter, classifyNixFailure, fetchGitHubOidcToken, formatHttpErrorMessage, getActionInput, maxLogChunkBytes, normalizeJobStatus, parseNixEvalJobsOutput, postJsonWithRetry, readActionState } from "./common-faf66b23.mjs";
+// packages/action/src/post.ts
 const maxEventsPerRequest = 100;
 const missingStatusMessage = "Job status not reported (add LiteUni/unici/status with if: always() or set UNICI_JOB_STATUS)";
 const statusSeverity = {
@@ -160,16 +159,27 @@ async function runActionPost(deps = {}) {
 		}
 		eventsToPost.push(jobEvent);
 	} else {
-		if (state.builtOutputsFile && state.targetsFile) try {
-			const [rawTargets, rawBuiltOutputs] = await Promise.all([readOptionalFileText(state.targetsFile, readFileText), readOptionalFileText(state.builtOutputsFile, readFileText)]);
-			if (rawTargets !== null && rawBuiltOutputs !== null) {
-				const parsedTargets = parseNixEvalJobsOutput(rawTargets);
+		if (state.builtOutputsFile && (state.targetDerivations !== void 0 || state.targetsFile)) try {
+			const rawBuiltOutputs = await readOptionalFileText(state.builtOutputsFile, readFileText);
+			let expectedTargets = null;
+			if (rawBuiltOutputs !== null) {
+				if (state.targetDerivations !== void 0) expectedTargets = state.targetDerivations;
+				else if (state.targetsFile) {
+					const rawTargets = await readOptionalFileText(state.targetsFile, readFileText);
+					if (rawTargets !== null) expectedTargets = parseNixEvalJobsOutput(rawTargets).builds.map((target) => ({
+						drvPath: target.drvPath,
+						attrPath: target.attrPath,
+						outPaths: target.outputs.map((output) => output.outPath)
+					}));
+				}
+			}
+			if (rawBuiltOutputs !== null && expectedTargets !== null) {
 				const builtOutPaths = new Set(rawBuiltOutputs.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("/nix/store/")));
 				const skippedDrvPaths = new Set(state.skipStatusDrvPaths ?? []);
 				const timestamp = now();
-				for (const target of parsedTargets.builds) {
-					if (target.outputs.length === 0 || skippedDrvPaths.has(target.drvPath)) continue;
-					if (target.outputs.every((output) => builtOutPaths.has(output.outPath))) eventsToPost.push({
+				for (const target of expectedTargets) {
+					if (target.outPaths.length === 0 || skippedDrvPaths.has(target.drvPath)) continue;
+					if (target.outPaths.every((outPath) => builtOutPaths.has(outPath))) eventsToPost.push({
 						drvPath: target.drvPath,
 						status: "succeeded",
 						stream: "system",

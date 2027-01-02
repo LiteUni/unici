@@ -27,10 +27,12 @@ const ignoredDirs = new Set([
   "node_modules",
   "dist",
   "action/dist",
+  "packages/web/dist",
 ]);
 
 const scannedExtensions = new Set([
   ".ts",
+  ".tsx",
   ".mjs",
   ".js",
   ".json",
@@ -39,6 +41,7 @@ const scannedExtensions = new Set([
   ".nix",
   ".sql",
   ".css",
+  ".html",
   ".md",
   ".toml",
 ]);
@@ -237,15 +240,19 @@ describe("repository hygiene", () => {
     expect(hits).toEqual([]);
   });
 
-  it("uses lowerCamelCase instead of CONSTANT_CASE in src and action identifiers", () => {
+  it("uses lowerCamelCase instead of CONSTANT_CASE in workspace package identifiers", () => {
     const files: string[] = [];
-    for (const root of ["src", "action"]) {
-      walkFiles(join(repoRoot, root), files);
+    const packagesDir = join(repoRoot, "packages");
+    for (const pkg of readdirSync(packagesDir)) {
+      const srcDir = join(packagesDir, pkg, "src");
+      if (statSync(srcDir).isDirectory()) {
+        walkFiles(srcDir, files);
+      }
     }
     const violations: string[] = [];
 
     for (const filePath of files) {
-      if (!filePath.endsWith(".ts")) {
+      if (!filePath.endsWith(".ts") && !filePath.endsWith(".tsx")) {
         continue;
       }
       const content = readFileSync(filePath, "utf8");
@@ -281,7 +288,7 @@ describe("repository hygiene", () => {
 
   it("avoids redirect error mode unsupported by default in Cloudflare Workers", () => {
     const files: string[] = [];
-    walkFiles(join(repoRoot, "src", "server"), files);
+    walkFiles(join(repoRoot, "packages", "server", "src"), files);
     const hits: string[] = [];
 
     for (const filePath of files) {

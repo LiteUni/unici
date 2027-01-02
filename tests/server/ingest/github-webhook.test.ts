@@ -1,19 +1,22 @@
 import { describe, expect, it } from "vitest";
-import { loadServerConfig } from "../../../src/server/config/config.ts";
-import { signGitHubWebhookPayload } from "../../../src/server/crypto/hmac.ts";
-import { createNodeSqliteDatabase, runMigrations } from "../../../src/server/db/node-sqlite.ts";
+import { loadServerConfig } from "../../../packages/server/src/config/config.ts";
+import { signGitHubWebhookPayload } from "../../../packages/server/src/crypto/hmac.ts";
+import {
+  createNodeSqliteDatabase,
+  runMigrations,
+} from "../../../packages/server/src/db/node-sqlite.ts";
 import {
   addEvalBinding,
   findOrCreateEvaluation,
   upsertJobset,
   upsertProject,
-} from "../../../src/server/db/repository.ts";
+} from "../../../packages/server/src/db/repository.ts";
 import {
   classifyWorkflowJobFailure,
   createGithubWebhookRoutes,
   mapRunnerLabelsToSystem,
-} from "../../../src/server/ingest/github-webhook.ts";
-import type { ComputeProvider } from "../../../src/server/providers/provider.ts";
+} from "../../../packages/server/src/ingest/github-webhook.ts";
+import type { ComputeProvider } from "../../../packages/server/src/providers/provider.ts";
 
 describe("github webhook helpers", () => {
   it("classifies workflow_job infra failures deterministically", () => {

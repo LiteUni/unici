@@ -4,9 +4,17 @@
 
 ## Runtimes
 
-- Cloudflare Workers (`src/entry/cloudflare.ts`, configured in `cloudflare.config.ts`) with D1 or libSQL storage, Workers Static Assets for `/styles.css`, and WebSocket hibernation via `LogStreamDO` (`src/server/do/log-stream.ts`).
-- Node.js 24+ (`src/entry/node.ts` and `unici serve`) with `node:sqlite` or libSQL storage and an in-memory log stream hub.
-- Generic Fetch runtimes (`src/entry/web.ts`) via `createWebApp`.
+- Cloudflare Workers (`packages/server/src/runtimes/cloudflare.ts`, configured in `cloudflare.config.ts`) with D1 or libSQL storage, Workers Static Assets serving `packages/web/dist`, and WebSocket hibernation via `LogStreamDO` (`packages/server/src/do/log-stream.ts`).
+- Node.js 24+ (`packages/server/src/runtimes/node.ts` and `unici serve`) with `node:sqlite` or libSQL storage and an in-memory log stream hub.
+- Generic Fetch runtimes (`packages/server/src/runtimes/web.ts`) via `createWebApp`.
+
+## Workspace
+
+- `packages/shared` (`@unici/shared`): domain schemas, `.unici.toml` validation, Nix log/eval parsers, HTTP helpers, and batch log reporter.
+- `packages/server` (`@unici/server`): Hono API, Hydra/Spindle/GitHub facades, storage adapters, scheduler, and runtime entrypoints.
+- `packages/web` (`@unici/web`): WinOnWeb SolidJS 2 workbench UI with `/`, `/projects`, `/pipelines`, `/infrastructure`, and `/settings` routes.
+- `packages/cli` (`@unici/cli`): `unici` CLI (`serve`, `migrate`, `keygen`, `run-attempt`, `tee-log`).
+- `packages/action` (`@unici/action`): GitHub Action entrypoints bundled into `action/dist/*.mjs`.
 
 ## Quick Start
 
@@ -19,22 +27,24 @@ pnpm run check
 pnpm run build
 ```
 
-Run locally with SQLite:
+Develop the web UI or run the server locally with SQLite:
 
 ```sh
+pnpm run dev:web
+pnpm run build:web
 pnpm run serve
 ```
 
-Apply database migrations and generate a Spindle keypair and HMAC claim secret with the CLI (`src/cli/index.ts`):
+Apply database migrations and generate a Spindle keypair and HMAC claim secret with the CLI (`packages/cli/src/index.ts`):
 
 ```sh
-node ./src/cli/index.ts migrate --db-path ./unici.db
-node ./src/cli/index.ts keygen --hostname ci.example.com
+node ./packages/cli/src/index.ts migrate --db-path ./unici.db
+node ./packages/cli/src/index.ts keygen --hostname ci.example.com
 ```
 
 ## Configuration
 
-All runtime environment variables are parsed and validated by `loadServerConfig` in `src/server/config/config.ts` (`ServerRuntimeEnv`). Storage defaults to D1 on Workers when `LIBSQL_URL` is unset and switches to libSQL when `LIBSQL_URL` is set (`LIBSQL_AUTH_TOKEN` carries credentials separately). GitHub OIDC and webhook ingestion accept pre-registered enabled projects and repositories whose owner appears in `UNICI_ALLOWED_OWNERS` (comma-separated or JSON array, defaulting new auto-registered repositories to private visibility unless confirmed public).
+All runtime environment variables are parsed and validated by `loadServerConfig` in `packages/server/src/config/config.ts` (`ServerRuntimeEnv`). Storage defaults to D1 on Workers when `LIBSQL_URL` is unset and switches to libSQL when `LIBSQL_URL` is set (`LIBSQL_AUTH_TOKEN` carries credentials separately). GitHub OIDC and webhook ingestion accept pre-registered enabled projects and repositories whose owner appears in `UNICI_ALLOWED_OWNERS` (comma-separated or JSON array, defaulting new auto-registered repositories to private visibility unless confirmed public).
 
 Deploy configuration for Cloudflare Workers lives in `cloudflare.config.ts` (`pnpm run deploy`), reading `UNICI_WORKER_NAME`, `UNICI_CUSTOM_DOMAIN`, `UNICI_CRON_SCHEDULE`, and `UNICI_D1_NAME` / `UNICI_D1_DATABASE_ID` (when `LIBSQL_URL` is unset).
 

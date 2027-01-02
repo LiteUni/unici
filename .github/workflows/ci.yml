@@ -32,7 +32,7 @@ jobs:
       - run: pnpm run build:action && git diff --exit-code action/dist && test -z "$(git ls-files --others --exclude-standard action/dist)"
       - run: pnpm run check
       - run: pnpm run build
-      - run: pnpm exec cf deploy --dry-run
+      - run: pnpm exec cf deploy --dry-run --prebuilt
       - name: Record unici job status
         if: always()
         uses: ./status

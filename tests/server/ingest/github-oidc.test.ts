@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { createFirnCache } from "../../../src/server/caches/firn.ts";
-import { loadServerConfig } from "../../../src/server/config/config.ts";
-import { signClaimToken } from "../../../src/server/crypto/hmac.ts";
-import { clearJwksCache } from "../../../src/server/crypto/jwt.ts";
-import { createNodeSqliteDatabase, runMigrations } from "../../../src/server/db/node-sqlite.ts";
+import { createFirnCache } from "../../../packages/server/src/caches/firn.ts";
+import { loadServerConfig } from "../../../packages/server/src/config/config.ts";
+import { signClaimToken } from "../../../packages/server/src/crypto/hmac.ts";
+import { clearJwksCache } from "../../../packages/server/src/crypto/jwt.ts";
+import {
+  createNodeSqliteDatabase,
+  runMigrations,
+} from "../../../packages/server/src/db/node-sqlite.ts";
 import {
   addEvalBinding,
   createAttempt,
@@ -14,16 +17,16 @@ import {
   upsertBuildPlan,
   upsertJobset,
   upsertProject,
-} from "../../../src/server/db/repository.ts";
-import { createGithubIngestRoutes } from "../../../src/server/ingest/github-oidc.ts";
-import type { ComputeProvider } from "../../../src/server/providers/provider.ts";
+} from "../../../packages/server/src/db/repository.ts";
+import { createGithubIngestRoutes } from "../../../packages/server/src/ingest/github-oidc.ts";
+import type { ComputeProvider } from "../../../packages/server/src/providers/provider.ts";
 import {
   decodeUtf8,
   encodeBase64Url,
   encodeJsonBase64Url,
   encodeUtf8,
-} from "../../../src/shared/encoding.ts";
-import type { SpindleLogFrame } from "../../../src/shared/protocol.ts";
+} from "../../../packages/shared/src/encoding/encoding.ts";
+import type { SpindleLogFrame } from "../../../packages/shared/src/index.ts";
 
 async function createTestOidcSigner() {
   const pair = await crypto.subtle.generateKey(

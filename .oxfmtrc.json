@@ -6,6 +6,7 @@
   "trailingComma": "all",
   "ignorePatterns": [
     "dist",
+    "packages/*/dist",
     "action/dist",
     ".cloudflare",
     ".devenv*",

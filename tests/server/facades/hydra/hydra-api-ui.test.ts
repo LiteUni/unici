@@ -1,6 +1,9 @@
 import * as v from "valibot";
 import { describe, expect, it, vi } from "vitest";
-import { createNodeSqliteDatabase, runMigrations } from "../../../../src/server/db/node-sqlite.ts";
+import {
+  createNodeSqliteDatabase,
+  runMigrations,
+} from "../../../../packages/server/src/db/node-sqlite.ts";
 import {
   addEvalBinding,
   appendLogChunk,
@@ -12,24 +15,24 @@ import {
   upsertBuildPlan,
   upsertJobset,
   upsertProject,
-} from "../../../../src/server/db/repository.ts";
+} from "../../../../packages/server/src/db/repository.ts";
 import {
   toHydraBuild,
   toHydraEval,
   type FlakeLock,
-} from "../../../../src/server/facades/hydra/diff.ts";
-import { createHydraRoutes } from "../../../../src/server/facades/hydra/hydra.ts";
+} from "../../../../packages/server/src/facades/hydra/diff.ts";
+import { createHydraRoutes } from "../../../../packages/server/src/facades/hydra/hydra.ts";
 import {
   listEvaluationsForJobsetPaginated,
   loadDashboardData,
   loadJobsetMatrix,
   loadProjectEvaluations,
-} from "../../../../src/server/facades/hydra/queries.ts";
+} from "../../../../packages/server/src/facades/hydra/queries.ts";
 import {
   hydraBuildSchema,
   hydraEvalSchema,
   hydraJobsetSchema,
-} from "../../../../src/shared/protocol.ts";
+} from "../../../../packages/shared/src/index.ts";
 
 function makeLock(rev: string): FlakeLock {
   return {
@@ -594,55 +597,52 @@ describe("hydra web UI upgrades", () => {
       expect(truncatedMatrix.totalMatchedRows).toBe(4);
 
       const app = createHydraRoutes({ db });
-      const defaultHtml = await (await app.request("/jobset/acme%2Fmatrix/main")).text();
-      expect(defaultHtml).toContain("Jobs matrix");
-      expect(defaultHtml).toContain("matrix-wrap");
-      expect(defaultHtml).toContain("matrix-sticky-col");
-      expect(defaultHtml).toContain("✓");
-      expect(defaultHtml).toContain("●");
-      expect(defaultHtml).toContain("✕");
-      expect(defaultHtml).toContain("…");
-      expect(defaultHtml).toContain("⊘");
-      expect(defaultHtml).toContain("bbbb222");
-      expect(defaultHtml).toContain("/job/acme%2Fmatrix/main/packages.cli?system=x86_64-linux");
+      const defaultRes = await app.request("/jobset/acme%2Fmatrix/main");
+      expect(defaultRes.status).toBe(200);
+      expect(defaultRes.headers.get("vary")).toBe("Accept");
+      expect(defaultRes.headers.get("content-type")).toContain("text/html");
+      expect(await defaultRes.text()).toContain('<div id="root"></div>');
 
-      const emptyDefaultHtml = await (
-        await app.request(`/jobset/acme%2Fmatrix/${emptyJobset.name}`)
-      ).text();
-      expect(emptyDefaultHtml).toContain("Recent evaluations");
+      const failingMatrix = await loadJobsetMatrix(db, {
+        jobsetId: jobset.id,
+        filter: { q: "", system: "", status: "failing" },
+      });
+      expect(failingMatrix.rows.map((row) => row.attrPath)).toEqual([
+        "packages.cli",
+        "packages.stopped",
+      ]);
 
-      const evalsTabHtml = await (await app.request("/jobset/acme%2Fmatrix/main?tab=evals")).text();
-      expect(evalsTabHtml).toContain("Recent evaluations");
-      expect(evalsTabHtml).not.toContain("matrix-wrap");
+      const changedMatrix = await loadJobsetMatrix(db, {
+        jobsetId: jobset.id,
+        filter: { q: "", system: "", status: "changed" },
+      });
+      expect(changedMatrix.rows.map((row) => row.attrPath)).toEqual(["packages.cli"]);
 
-      const failingHtml = await (
-        await app.request("/jobset/acme%2Fmatrix/main?tab=jobs&status=failing")
-      ).text();
-      expect(failingHtml).toContain("packages.cli");
-      expect(failingHtml).not.toContain("packages.web");
+      const uncachedMatrix = await loadJobsetMatrix(db, {
+        jobsetId: jobset.id,
+        filter: { q: "", system: "", status: "uncached" },
+      });
+      expect(uncachedMatrix.rows.map((row) => row.attrPath)).toEqual([
+        "packages.cli",
+        "packages.stopped",
+        "packages.worker",
+      ]);
 
-      const changedHtml = await (
-        await app.request("/jobset/acme%2Fmatrix/main?tab=jobs&status=changed")
-      ).text();
-      expect(changedHtml).toContain("packages.cli");
-      expect(changedHtml).not.toContain("packages.web");
+      const filteredMatrix = await loadJobsetMatrix(db, {
+        jobsetId: jobset.id,
+        filter: { q: "web", system: "aarch64-linux", status: "all" },
+      });
+      expect(filteredMatrix.rows.map((row) => row.attrPath)).toEqual(["packages.web"]);
 
-      const uncachedHtml = await (
-        await app.request("/jobset/acme%2Fmatrix/main?tab=jobs&status=uncached")
-      ).text();
-      expect(uncachedHtml).toContain("packages.cli");
-      expect(uncachedHtml).not.toContain("packages.web");
+      const wildcardMatrix = await loadJobsetMatrix(db, {
+        jobsetId: jobset.id,
+        filter: { q: "%", system: "", status: "all" },
+      });
+      expect(wildcardMatrix.rows).toEqual([]);
 
-      const filteredHtml = await (
-        await app.request("/jobset/acme%2Fmatrix/main?tab=jobs&q=web&system=aarch64-linux")
-      ).text();
-      expect(filteredHtml).toContain("packages.web");
-      expect(filteredHtml).not.toContain("packages.cli");
-
-      const wildcardHtml = await (
-        await app.request("/jobset/acme%2Fmatrix/main?tab=jobs&q=%25")
-      ).text();
-      expect(wildcardHtml).toContain("No jobs match the active filters.");
+      const emptyRes = await app.request(`/jobset/acme%2Fmatrix/${emptyJobset.name}`);
+      expect(emptyRes.status).toBe(200);
+      expect(await emptyRes.text()).toContain('<div id="root"></div>');
     } finally {
       db.close();
     }
@@ -721,20 +721,11 @@ describe("hydra web UI upgrades", () => {
       expect(v.parse(hydraBuildSchema, body.latest).system).toBe("x86_64-linux");
       expect(body.history).toHaveLength(1);
 
-      const html = await (await app.request("/job/acme%2Fhist/main/packages.cli")).text();
-      expect(html).toContain("All systems");
-      expect(html).toContain("aarch64-linux");
-      expect(html).toContain("x86_64-linux");
-      expect(html).toContain("Latest build");
-      expect(html).toContain("Latest finished");
-      expect(html).toContain("Raw log");
-      expect(html).toContain("Badge SVG");
-      expect(html).toContain("nix build &#39;github:acme/hist/feedbeef1234#packages.cli&#39;");
-      expect(html).toContain("/nix/store/cli-arm-out");
-      const x86Html = await (
-        await app.request("/job/acme%2Fhist/main/packages.cli?system=x86_64-linux")
-      ).text();
-      expect(x86Html).toContain("/nix/store/cli-x86-out");
+      const htmlRes = await app.request("/job/acme%2Fhist/main/packages.cli");
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.headers.get("vary")).toBe("Accept");
+      expect(htmlRes.headers.get("content-type")).toContain("text/html");
+      expect(await htmlRes.text()).toContain('<div id="root"></div>');
       expect((await app.request("/job/acme%2Fhist/main/packages.missing")).status).toBe(404);
     } finally {
       db.close();
@@ -810,51 +801,18 @@ describe("hydra web UI upgrades", () => {
 
       const app = createHydraRoutes({ db, logChunkLimit: 2 });
 
-      const pendingEvalHtml = await (await app.request(`/eval/${ev.evaluation.id}`)).text();
-      expect(pendingEvalHtml).toContain(`<meta http-equiv="refresh" content="5" />`);
-      expect(pendingEvalHtml).toContain("x86_64-linux");
-      expect(pendingEvalHtml).toContain("aarch64-darwin");
-      expect(pendingEvalHtml).toContain("https://github.com/acme/ui/actions/runs/123456");
-      expect(pendingEvalHtml).toContain("https://github.com/acme/ui/pull/42");
-      expect(pendingEvalHtml).toContain("did:plc:abc123");
-      expect(pendingEvalHtml).toContain("pipe-99");
-      expect(pendingEvalHtml).not.toContain(`href="javascript:`);
-      expect(pendingEvalHtml).not.toContain("style=");
-      expect(pendingEvalHtml).not.toContain("<script");
+      const evalRes = await app.request(`/eval/${ev.evaluation.id}`);
+      expect(evalRes.status).toBe(200);
+      expect(evalRes.headers.get("vary")).toBe("Accept");
+      expect(evalRes.headers.get("content-security-policy")).toContain("script-src 'self'");
+      expect(await evalRes.text()).toContain('<div id="root"></div>');
 
-      const filteredEvalHtml = await (
-        await app.request(`/eval/${ev.evaluation.id}?system=aarch64-darwin&q=done`)
-      ).text();
-      expect(filteredEvalHtml).toContain("packages.done");
-      expect(filteredEvalHtml).not.toContain("packages.running");
+      const buildRes = await app.request(`/build/${doneBuild!.id}`);
+      expect(buildRes.status).toBe(200);
+      expect(buildRes.headers.get("vary")).toBe("Accept");
+      expect(await buildRes.text()).toContain('<div id="root"></div>');
 
-      await db.run("UPDATE evaluations SET status = 'succeeded' WHERE id = ?", [ev.evaluation.id]);
-      const finishedEvalHtml = await (await app.request(`/eval/${ev.evaluation.id}`)).text();
-      expect(finishedEvalHtml).not.toContain(`http-equiv="refresh"`);
-
-      const runningBuildHtml = await (await app.request(`/build/${runningBuild!.id}`)).text();
-      expect(runningBuildHtml).toContain(`<meta http-equiv="refresh" content="5" />`);
-      const runningExpandedHtml = await (
-        await app.request(`/build/${runningBuild!.id}?logs=all`)
-      ).text();
-      expect(runningExpandedHtml).not.toContain(`http-equiv="refresh"`);
-
-      const truncatedBuildHtml = await (await app.request(`/build/${doneBuild!.id}`)).text();
-      expect(truncatedBuildHtml).not.toContain(`http-equiv="refresh"`);
-      expect(truncatedBuildHtml).toContain("Outputs &amp; Reproduction");
-      expect(truncatedBuildHtml).toContain("nix path-info -rsSh &#39;/nix/store/done-out&#39;");
-      expect(truncatedBuildHtml).toContain(
-        "nix build &#39;github:acme/ui/cafebabe0000#packages.done&#39;",
-      );
-      expect(truncatedBuildHtml).toContain("?logs=all");
-      expect(truncatedBuildHtml).toContain(`/build/${doneBuild!.id}/log/raw`);
-      expect(truncatedBuildHtml).toContain("chunk-1");
-      expect(truncatedBuildHtml).toContain("chunk-2");
-      expect(truncatedBuildHtml).not.toContain("chunk-5");
-
-      const fullBuildHtml = await (await app.request(`/build/${doneBuild!.id}?logs=all`)).text();
-      expect(fullBuildHtml).toContain("chunk-5");
-      expect(fullBuildHtml).toContain("Showing all 5 chunks");
+      expect((await app.request(`/build/${runningBuild!.id}`)).status).toBe(200);
     } finally {
       db.close();
     }

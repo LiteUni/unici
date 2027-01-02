@@ -25,6 +25,11 @@
               ./package.json
               ./pnpm-lock.yaml
               ./pnpm-workspace.yaml
+              ./packages/shared/package.json
+              ./packages/server/package.json
+              ./packages/web/package.json
+              ./packages/cli/package.json
+              ./packages/action/package.json
             ];
           };
           appSrc = fileset.toSource {
@@ -33,12 +38,16 @@
               ./package.json
               ./pnpm-lock.yaml
               ./pnpm-workspace.yaml
-              ./src
+              ./tsconfig.base.json
+              ./packages/shared/package.json
+              ./packages/server/package.json
+              ./packages/web/package.json
+              ./packages/cli/package.json
+              ./packages/action/package.json
+              ./packages
               ./migrations
-              ./public
             ];
           };
-          pnpmInstallFlags = [ "--prod" ];
         in
         pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
           pname = "unici";
@@ -48,12 +57,9 @@
           pnpmDeps = pkgs.fetchPnpmDeps {
             inherit (finalAttrs) pname version;
             src = pnpmDepsSrc;
-            inherit pnpmInstallFlags;
             fetcherVersion = 5;
-            hash = "sha256-1mDfzGHhKrslv9nnmAn3WMZLy+NXocEKZp/d0KVIamU=";
+            hash = "sha256-vTKD7kBkYV7E2hUKnkT+fqsu7Zb+6AsZlf855TFucKc=";
           };
-
-          inherit pnpmInstallFlags;
 
           nativeBuildInputs = [
             pkgs.makeWrapper
@@ -62,16 +68,28 @@
             pkgs.pnpmConfigHook
           ];
 
-          dontBuild = true;
+          buildPhase = ''
+            runHook preBuild
+
+            pnpm --filter @unici/web run build
+
+            runHook postBuild
+          '';
 
           installPhase = ''
             runHook preInstall
 
-            mkdir -p $out/lib/unici $out/bin
-            cp -r package.json src migrations public node_modules $out/lib/unici/
+            # Reinstall only the CLI/server/shared production closure after building @unici/web
+            rm -rf node_modules packages/*/node_modules
+            pnpm install --offline --prod --frozen-lockfile --ignore-scripts --filter-prod @unici/cli...
+
+            mkdir -p $out/lib/unici/packages/web $out/bin
+            cp -rP package.json pnpm-workspace.yaml migrations node_modules $out/lib/unici/
+            cp -rP packages/shared packages/server packages/cli $out/lib/unici/packages/
+            cp -rP packages/web/package.json packages/web/dist $out/lib/unici/packages/web/
 
             makeWrapper ${pkgs.nodejs_24}/bin/node $out/bin/unici \
-              --add-flags "$out/lib/unici/src/cli/index.ts"
+              --add-flags "$out/lib/unici/packages/cli/src/index.ts"
 
             runHook postInstall
           '';

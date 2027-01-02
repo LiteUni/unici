@@ -1,0 +1,27 @@
+{
+  "name": "@unici/cli",
+  "version": "0.1.0",
+  "private": true,
+  "bin": {
+    "unici": "./src/index.ts"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@clerc/plugin-completions": "2.0.0-beta.6",
+    "@unici/server": "workspace:*",
+    "@unici/shared": "workspace:*",
+    "clerc": "2.0.0-beta.6",
+    "valibot": "^1.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}

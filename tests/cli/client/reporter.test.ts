@@ -5,7 +5,7 @@ import {
   normalizeHttpUrl,
   splitIntoUtf8Chunks,
   utf8ByteLength,
-} from "../../../src/cli/client/reporter.ts";
+} from "../../../packages/shared/src/client/reporter.ts";
 
 describe("BatchLogReporter", () => {
   it("splits multi-byte UTF-8 text into bounded chunks without corrupting code points", () => {
@@ -53,12 +53,15 @@ describe("BatchLogReporter", () => {
 
     expect(echoed[0]).toBe("building widget\n");
     expect(echoed[1]).toBe("cc -O2 main.c\n");
-    expect(requests.length).toBeGreaterThanOrEqual(3);
+    expect(requests.length).toBeGreaterThanOrEqual(1);
     expect(requests[0]?.url).toBe("https://ci.example.com/api/v1/ingest/events");
     expect(requests[0]?.auth).toBe("Bearer oidc-jwt");
-    for (const request of requests) {
-      const body = request.body as { events: Array<{ chunk: string }> };
-      expect(utf8ByteLength(body.events[0]?.chunk ?? "")).toBeLessThanOrEqual(maxLogChunkBytes);
+    const allEvents = requests.flatMap(
+      (request) => (request.body as { events: Array<{ chunk: string }> }).events,
+    );
+    expect(allEvents.length).toBeGreaterThanOrEqual(3);
+    for (const event of allEvents) {
+      expect(utf8ByteLength(event.chunk)).toBeLessThanOrEqual(maxLogChunkBytes);
     }
   });
 

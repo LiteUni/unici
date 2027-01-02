@@ -10,5 +10,12 @@
     "typescript/no-explicit-any": "error",
     "typescript/consistent-type-imports": "error"
   },
-  "ignorePatterns": ["dist", "action/dist", ".cloudflare", ".devenv*", "node_modules"]
+  "ignorePatterns": [
+    "dist",
+    "packages/*/dist",
+    "action/dist",
+    ".cloudflare",
+    ".devenv*",
+    "node_modules"
+  ]
 }

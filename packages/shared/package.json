@@ -1,0 +1,24 @@
+{
+  "name": "@unici/shared",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./domain/*": "./src/domain/*.ts",
+    "./config/*": "./src/config/*.ts",
+    "./nix/*": "./src/nix/*.ts",
+    "./encoding/*": "./src/encoding/*.ts",
+    "./http/*": "./src/http/*.ts",
+    "./client/*": "./src/client/*.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "valibot": "^1.6.0"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2"
+  }
+}

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { bindings, defineConfig, exports, triggers } from "cf/config";
-import * as entrypoint from "./src/entry/cloudflare.ts" with { type: "cf-worker" };
+import * as entrypoint from "./packages/server/src/runtimes/cloudflare.ts" with { type: "cf-worker" };
 
 interface UniciDeployEnv {
   UNICI_WORKER_NAME?: string;
@@ -11,7 +11,6 @@ interface UniciDeployEnv {
   UNICI_D1_DATABASE_ID?: string;
   UNICI_CRON_SCHEDULE?: string;
   LIBSQL_URL?: string;
-  UNICI_LIBSQL_URL?: string;
 }
 
 function readLocalEnvFiles(dir: string): Record<string, string | undefined> {
@@ -48,7 +47,7 @@ export default defineConfig(({ mode }) => {
   const env: UniciDeployEnv =
     mode === "test" ? {} : { ...readLocalEnvFiles(import.meta.dirname), ...process.env };
   const workerName = env.UNICI_WORKER_NAME?.trim() || "unici";
-  const libsqlUrl = env.LIBSQL_URL?.trim() || env.UNICI_LIBSQL_URL?.trim();
+  const libsqlUrl = env.LIBSQL_URL?.trim();
   const d1Name = env.UNICI_D1_NAME?.trim() || "unici";
   const d1DatabaseId = env.UNICI_D1_DATABASE_ID?.trim();
   const cronSchedule = env.UNICI_CRON_SCHEDULE?.trim() || "* * * * *";

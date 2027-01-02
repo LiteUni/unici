@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { runMigrateCommand } from "../../../src/cli/commands/migrate.ts";
+import { runMigrateCommand } from "../../../packages/cli/src/commands/migrate.ts";
 
 describe("runMigrateCommand", () => {
   it("applies migrations to SQLite idempotently", async () => {

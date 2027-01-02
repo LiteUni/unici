@@ -1,9 +1,13 @@
 import { applyD1Migrations, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import worker, { type CloudflareWorkerEnv } from "../../src/entry/cloudflare.ts";
-import { clearJwksCache, generateEs256KeyPair } from "../../src/server/crypto/jwt.ts";
-import { encodeBase64Url, encodeJsonBase64Url, encodeUtf8 } from "../../src/shared/encoding.ts";
+import worker, { type CloudflareWorkerEnv } from "../../packages/server/src/runtimes/cloudflare.ts";
+import { clearJwksCache, generateEs256KeyPair } from "../../packages/server/src/crypto/jwt.ts";
+import {
+  encodeBase64Url,
+  encodeJsonBase64Url,
+  encodeUtf8,
+} from "../../packages/shared/src/encoding/encoding.ts";
 
 interface TestWorkerEnv extends CloudflareWorkerEnv {
   DB: D1Database;
@@ -48,7 +52,7 @@ async function signTestOidcToken(params: {
 }
 
 describe("cloudflare worker entrypoint", () => {
-  it("serves /healthz, /.well-known/did.json, Hydra /, /styles.css, and Spindle /xrpc/_health", async () => {
+  it("serves /healthz, /.well-known/did.json, Hydra /, built assets, and Spindle /xrpc/_health", async () => {
     const baseEnv = env as unknown as TestWorkerEnv;
     await applyD1Migrations(baseEnv.DB, baseEnv.TEST_MIGRATIONS);
     const spindleKeys = await generateEs256KeyPair();
@@ -97,7 +101,23 @@ describe("cloudflare worker entrypoint", () => {
     );
     expect(hydraResp.status).toBe(200);
     expect(hydraResp.headers.get("content-type")).toContain("text/html");
-    expect(hydraResp.headers.get("content-security-policy")).toContain("style-src 'self'");
+    expect(hydraResp.headers.get("content-security-policy")).toContain("script-src 'self'");
+    expect(hydraResp.headers.get("content-security-policy")).toContain(
+      "style-src 'self' 'unsafe-inline'",
+    );
+    expect(hydraResp.headers.get("vary")).toContain("Accept");
+    const hydraHtml = await hydraResp.text();
+    expect(hydraHtml).toContain('<div id="root"></div>');
+
+    const overviewResp = await worker.fetch(
+      new Request("https://ci.example.com/api/v1/ui/overview"),
+      workerEnv,
+      dummyCtx,
+    );
+    expect(overviewResp.status).toBe(200);
+    expect(await overviewResp.json()).toMatchObject({
+      instance: { spindleEnabled: true, spindleDid: "did:web:ci.example.com" },
+    });
 
     const spindleHealthResp = await worker.fetch(
       new Request("https://ci.example.com/xrpc/_health"),
@@ -112,13 +132,24 @@ describe("cloudflare worker entrypoint", () => {
     });
 
     expect(baseEnv.ASSETS).toBeDefined();
-    const cssResp = await worker.fetch(
-      new Request("https://ci.example.com/styles.css"),
+    const assetMatch = hydraHtml.match(/src="(\/assets\/[^"]+\.js)"/);
+    expect(assetMatch).not.toBeNull();
+    const assetResp = await worker.fetch(
+      new Request(`https://ci.example.com${assetMatch![1]}`),
       workerEnv,
       dummyCtx,
     );
-    expect(cssResp.status).toBe(200);
-    expect(cssResp.headers.get("content-type")).toContain("text/css");
+    expect(assetResp.status).toBe(200);
+    expect(assetResp.headers.get("content-type")).toContain("javascript");
+    expect(assetResp.headers.get("x-content-type-options")).toBe("nosniff");
+
+    const traversalResp = await worker.fetch(
+      new Request("https://ci.example.com/assets/%2e%2e%2findex.html"),
+      workerEnv,
+      dummyCtx,
+    );
+    expect(traversalResp.status).toBe(400);
+    expect(traversalResp.headers.get("x-content-type-options")).toBe("nosniff");
 
     await worker.scheduled(
       {} as ScheduledController,

@@ -3,8 +3,8 @@ import {
   NixActivityTracker,
   runTeeLogCommand,
   sliceEventBatches,
-} from "../../../src/cli/commands/tee-log.ts";
-import { encodeJsonBase64Url } from "../../../src/shared/encoding.ts";
+} from "../../../packages/cli/src/commands/tee-log.ts";
+import { encodeJsonBase64Url } from "../../../packages/shared/src/encoding/encoding.ts";
 
 async function* chunksOf(items: readonly string[]): AsyncGenerator<string> {
   for (const item of items) {
