@@ -14,6 +14,7 @@
     "build:web": "pnpm --filter @unici/web run build",
     "cf-typegen": "cf workers types",
     "check": "pnpm run typecheck && pnpm run lint && pnpm run test",
+    "check:ci": "rm -rf packages/web/dist .cloudflare/output && pnpm run build:action && git diff --exit-code action/dist && test -z \"$(git ls-files --others --exclude-standard action/dist)\" && pnpm run check && pnpm run build && pnpm exec cf deploy --dry-run --prebuilt",
     "db:migrate": "cf d1 migrations apply DB",
     "db:migrate:local": "cf d1 migrations apply DB --local",
     "deploy": "pnpm run build && cf deploy --prebuilt",
@@ -21,8 +22,9 @@
     "dev:web": "pnpm --filter @unici/web run dev",
     "lint": "oxlint . && oxfmt --check .",
     "lint:fix": "oxlint --fix . && oxfmt .",
+    "prepare": "simple-git-hooks",
     "serve": "node ./packages/cli/src/index.ts serve",
-    "test": "vitest run && vitest run --config vitest.node.config.ts",
+    "test": "pnpm run build:web && vitest run && vitest run --config vitest.node.config.ts",
     "typecheck": "pnpm run cf-typegen && pnpm -r run typecheck && tsc --noEmit"
   },
   "devDependencies": {
@@ -30,13 +32,26 @@
     "@cloudflare/vitest-plugin": "^1.13.2",
     "@types/node": "^26.6.12",
     "cf": "^1.4.0",
+    "lint-staged": "^17.7.0",
     "oxfmt": "^0.84.0",
     "oxlint": "^1.99.0",
+    "simple-git-hooks": "^2.14.0",
     "tsdown": "^0.23.12",
     "typescript": "^7.1.2",
     "valibot": "^1.6.0",
     "vite": "^8.4.6",
     "vitest": "^5.1.2"
+  },
+  "simple-git-hooks": {
+    "pre-commit": "export PATH=\"$PWD/.devenv/profile/bin:$PATH\"; pnpm exec lint-staged && pnpm run check:ci",
+    "pre-push": "export PATH=\"$PWD/.devenv/profile/bin:$PATH\"; pnpm run check:ci"
+  },
+  "lint-staged": {
+    "*.{cjs,cjsx,cts,ctsx,js,jsx,mjs,mjsx,mts,mtsx,ts,tsx}": [
+      "oxfmt --write --no-error-on-unmatched-pattern",
+      "oxlint --fix --no-error-on-unmatched-pattern"
+    ],
+    "*.{css,graphql,gql,html,json,json5,jsonc,less,md,mdx,scss,svelte,toml,yaml,yml}": "oxfmt --write --no-error-on-unmatched-pattern"
   },
   "engines": {
     "node": "^24.16.0 || >=26.3.0"

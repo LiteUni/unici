@@ -4,5 +4,6 @@ minimumReleaseAge: 0
 shellEmulator: true
 allowBuilds:
   esbuild: true
+  simple-git-hooks: true
   tsdown: true
   workerd: true
