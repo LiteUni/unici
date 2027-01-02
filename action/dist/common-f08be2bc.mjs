@@ -1244,6 +1244,10 @@ const actionStateSchema = /* @__PURE__ */ object({
 	jobsetName: /* @__PURE__ */ pipe(/* @__PURE__ */ string(), /* @__PURE__ */ minLength(1)),
 	commitSha: /* @__PURE__ */ pipe(/* @__PURE__ */ string(), /* @__PURE__ */ minLength(1)),
 	buildLogFile: /* @__PURE__ */ optional(/* @__PURE__ */ string()),
+	targetsFile: /* @__PURE__ */ optional(/* @__PURE__ */ string()),
+	builtOutputsFile: /* @__PURE__ */ optional(/* @__PURE__ */ string()),
+	finalize: /* @__PURE__ */ optional(/* @__PURE__ */ boolean()),
+	skipStatusDrvPaths: /* @__PURE__ */ optional(/* @__PURE__ */ array(/* @__PURE__ */ string())),
 	cacheUrls: /* @__PURE__ */ array(/* @__PURE__ */ string()),
 	createdAt: /* @__PURE__ */ number()
 });
@@ -1253,6 +1257,13 @@ function getActionInput(name, env = process.env) {
 	if (raw === void 0) return;
 	const trimmed = raw.trim();
 	return trimmed.length > 0 ? trimmed : void 0;
+}
+function parseBooleanInput(raw, defaultValue, name) {
+	if (raw === void 0) return defaultValue;
+	const normalized = raw.trim().toLowerCase();
+	if (normalized === "true" || normalized === "1" || normalized === "yes") return true;
+	if (normalized === "false" || normalized === "0" || normalized === "no") return false;
+	throw new Error(`Invalid boolean input ${name}: "${raw}" (expected true or false)`);
 }
 function splitListInput(raw) {
 	if (!raw) return [];
@@ -1299,10 +1310,13 @@ async function fetchGitHubOidcToken(params) {
 	const base = normalizeHttpUrl(params.requestUrl, "ACTIONS_ID_TOKEN_REQUEST_URL");
 	const url = new URL(base);
 	url.searchParams.set("audience", params.audience);
-	const response = await (params.fetchImpl ?? fetch)(url, { headers: {
-		authorization: `Bearer ${params.requestToken}`,
-		accept: "application/json"
-	} });
+	const response = await (params.fetchImpl ?? fetch)(url, {
+		redirect: "manual",
+		headers: {
+			authorization: `Bearer ${params.requestToken}`,
+			accept: "application/json"
+		}
+	});
 	if (!response.ok) throw new Error(`Failed to fetch GitHub Actions OIDC token: HTTP ${response.status}`);
 	return parse(oidcResponseSchema, await response.json()).value;
 }
@@ -1341,4 +1355,4 @@ async function inferTrustTier(env = process.env, readFileText = (path) => readFi
 		return "ephemeral_sandboxed";
 	}
 }
-export { BatchLogReporter, actionModeSchema, appendGithubKeyValues, array, boolean, classifyNixFailure, fetchGitHubOidcToken, formatHttpErrorMessage, getActionInput, inferJobsetName, inferPrNumber, inferRunnerSystem, inferTrustTier, ingestPlanBuildSchema, looseObject, maxLogChunkBytes, minLength, normalizeHttpUrl, normalizeJobStatus, optional, parse, pipe, postJsonWithRetry, readActionState, record, safeParse, splitListInput, string, union, writeActionState };
+export { BatchLogReporter, actionModeSchema, appendGithubKeyValues, array, boolean, classifyNixFailure, fetchGitHubOidcToken, formatHttpErrorMessage, getActionInput, inferJobsetName, inferPrNumber, inferRunnerSystem, inferTrustTier, ingestPlanBuildSchema, looseObject, maxLogChunkBytes, minLength, normalizeHttpUrl, normalizeJobStatus, nullable, optional, parse, parseBooleanInput, pipe, postJsonWithRetry, readActionState, record, safeParse, splitListInput, string, union, writeActionState };

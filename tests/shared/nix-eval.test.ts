@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseNixEvalJobsOutput } from "../../src/shared/nix-eval.ts";
+import { applyScheduledTargetsOverlay, parseNixEvalJobsOutput } from "../../src/shared/nix-eval.ts";
 
 describe("parseNixEvalJobsOutput", () => {
   it("parses nix-eval-jobs JSONL output including cache status and constituents", () => {
@@ -120,5 +120,104 @@ describe("parseNixEvalJobsOutput", () => {
     expect(() =>
       parseNixEvalJobsOutput(JSON.stringify([{ name: "broken", system: "x86_64-linux" }])),
     ).toThrow('Invalid nix-eval-jobs entry for "<unknown>"');
+  });
+
+  it("merges multi-output targets sharing drvPath and overlays scheduled targets", () => {
+    const candidates = parseNixEvalJobsOutput(
+      JSON.stringify([
+        {
+          attrPath: "packages.x86_64-linux.hello",
+          outputName: "out",
+          name: "hello-1.0",
+          system: "x86_64-linux",
+          drvPath: "/nix/store/hello.drv",
+          outputPath: "/nix/store/hello-out",
+          cacheStatus: "cached",
+          constituents: ["/nix/store/dep1.drv"],
+        },
+        {
+          attrPath: "packages.x86_64-linux.hello",
+          outputName: "dev",
+          name: "hello-1.0",
+          system: "x86_64-linux",
+          drvPath: "/nix/store/hello.drv",
+          outputPath: "/nix/store/hello-dev",
+          cacheStatus: "notBuilt",
+          constituents: ["/nix/store/dep1.drv", "/nix/store/dep2.drv"],
+        },
+        {
+          attrPath: "packages.x86_64-linux.hello",
+          outputName: "out",
+          name: "hello-1.0",
+          system: "x86_64-linux",
+          drvPath: "/nix/store/hello.drv",
+          outputPath: "/nix/store/hello-out",
+          cacheStatus: "cached",
+        },
+        {
+          attrPath: "packages.x86_64-linux.cached-only",
+          outputName: "out",
+          name: "cached-1.0",
+          system: "x86_64-linux",
+          drvPath: "/nix/store/cached.drv",
+          outputPath: "/nix/store/cached-out",
+        },
+      ]),
+    );
+    expect(candidates.errors).toEqual([]);
+    expect(candidates.builds).toEqual([
+      {
+        attrPath: "packages.x86_64-linux.hello",
+        system: "x86_64-linux",
+        drvPath: "/nix/store/hello.drv",
+        nixName: "hello-1.0",
+        isCached: false,
+        priority: 100,
+        dependsOnDrvPaths: ["/nix/store/dep1.drv", "/nix/store/dep2.drv"],
+        outputs: [
+          { name: "out", outPath: "/nix/store/hello-out" },
+          { name: "dev", outPath: "/nix/store/hello-dev" },
+        ],
+      },
+      {
+        attrPath: "packages.x86_64-linux.cached-only",
+        system: "x86_64-linux",
+        drvPath: "/nix/store/cached.drv",
+        nixName: "cached-1.0",
+        isCached: false,
+        priority: 100,
+        dependsOnDrvPaths: [],
+        outputs: [{ name: "out", outPath: "/nix/store/cached-out" }],
+      },
+    ]);
+
+    const scheduled = parseNixEvalJobsOutput(
+      JSON.stringify([
+        {
+          attrPath: "packages.x86_64-linux.hello",
+          outputName: "out",
+          name: "hello-1.0",
+          system: "x86_64-linux",
+          drvPath: "/nix/store/hello-other-drv.drv",
+          outputPath: "/nix/store/hello-out",
+          cacheStatus: "cached",
+        },
+        {
+          attrPath: "packages.aarch64-darwin.extra",
+          outputName: "out",
+          name: "extra-1.0",
+          system: "aarch64-darwin",
+          drvPath: "/nix/store/extra.drv",
+          outputPath: "/nix/store/extra-out",
+          cacheStatus: "cached",
+        },
+      ]),
+    );
+    const overlaid = applyScheduledTargetsOverlay(candidates.builds, scheduled.builds);
+    expect(overlaid).toEqual([
+      { ...candidates.builds[0]!, isCached: false },
+      { ...candidates.builds[1]!, isCached: true },
+      { ...scheduled.builds[1]!, isCached: false },
+    ]);
   });
 });

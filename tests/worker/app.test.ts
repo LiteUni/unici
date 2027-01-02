@@ -76,7 +76,19 @@ describe("cloudflare worker entrypoint", () => {
       dummyCtx,
     );
     expect(didResp.status).toBe(200);
+    expect(didResp.headers.get("access-control-allow-origin")).toBe("*");
     expect(((await didResp.json()) as { id: string }).id).toBe("did:web:ci.example.com");
+
+    const corsPreflight = await worker.fetch(
+      new Request("https://ci.example.com/xrpc/org.tangled.ci.queryPipelines", {
+        method: "OPTIONS",
+      }),
+      workerEnv,
+      dummyCtx,
+    );
+    expect(corsPreflight.status).toBe(204);
+    expect(corsPreflight.headers.get("access-control-allow-origin")).toBe("*");
+    expect(corsPreflight.headers.get("access-control-allow-methods")).toBe("GET, POST, OPTIONS");
 
     const hydraResp = await worker.fetch(
       new Request("https://ci.example.com/", { headers: { accept: "text/html" } }),

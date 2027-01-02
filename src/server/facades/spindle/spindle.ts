@@ -1,16 +1,21 @@
 import { Hono } from "hono";
 import * as v from "valibot";
+import { decodeUtf8 } from "../../../shared/encoding.ts";
 import type { LoadedConfig } from "../../config/config.ts";
+import { encodeAtprotoEventFrame } from "../../crypto/cbor.ts";
 import {
   buildDidWebDocument,
   exportP256PublicKeyIdentity,
   importEs256PrivateKey,
 } from "../../crypto/jwt.ts";
+import { encryptSpindleSecret, resolveSpindleSecretMaster } from "../../crypto/secret-box.ts";
 import type { SqlDatabase } from "../../db/database.ts";
 import type { LogChunkRecord } from "../../db/repository.ts";
 import {
   addEvalBinding,
+  deleteSpindleSecret,
   findOrCreateEvaluation,
+  getProjectByRepoDid,
   getProjectBySlug,
   listBuildsForEvaluation,
   listEvalBindings,
@@ -20,6 +25,7 @@ import {
 import type { LogStreamHub, LogStreamUpgradeHandler } from "../../do/log-stream.ts";
 import { readBoundedJsonBody } from "../../http/body.ts";
 import type {
+  BuildStatus,
   EvalBinding,
   Evaluation,
   Project,
@@ -27,16 +33,19 @@ import type {
   SpindleNotifyEvent,
 } from "../../../shared/protocol.ts";
 import {
+  spindleAddSecretSchema,
   spindleApprovePipelineSchema,
   spindleCancelPipelineSchema,
   spindleDeclareRepoSchema,
   spindleNotifyEventSchema,
+  spindleRemoveSecretSchema,
   spindleRetryPipelineSchema,
   spindleTriggerPipelineSchema,
 } from "../../../shared/protocol.ts";
 import type { DidKeyResolver } from "./auth.ts";
 import {
   createDidResolver,
+  extractWebSocketSubprotocolAuth,
   isCallerAuthorizedForRepo,
   isDidAllowedByAdmission,
   normalizeKnotDid,
@@ -44,17 +53,34 @@ import {
   verifySpindleServiceAuth,
 } from "./auth.ts";
 import {
-  buildLogBackfillFrames,
+  fetchKnotBranchHeadCommit,
+  isHex40,
+  parseRepoIdentifier,
+  resolveRepoFromManifest,
+  type ParsedRepoIdentifier,
+} from "./manifest.ts";
+import {
+  assignWorkflowsAndSteps,
+  buildLogBackfillCborFrames,
   buildPipelineChannelKey,
   buildTangledProjectSlug,
-  buildWorkflowDefinition,
+  buildWorkflowDefinitionView,
+  filterWorkflowBuilds,
   isTerminalEvaluationStatus,
-  mapBuildsToSpindleJobs,
   mapEvaluationToPipelineSummary,
-  parseRepoParam,
+  mapEvaluationToPipelineView,
   parseSlugToRepo,
+  sanitizeWorkflowId,
+  spindleCollapsedBuildThreshold,
+  spindleTriggerManual,
+  spindleTriggerPullRequest,
+  spindleTriggerPush,
   spindleVirtualWorkflowName,
   spindleVirtualWorkflowPath,
+  zeroCommitSha,
+  type SpindleWorkflowStatus,
+  type SpindleWorkflowView,
+  type WorkflowBuildItem,
 } from "./mapping.ts";
 
 export interface SpindleRepoRegistration {
@@ -62,6 +88,8 @@ export interface SpindleRepoRegistration {
   name: string;
   knot: string;
   knotDid?: string;
+  ownerDid?: string;
+  repoAdmitted?: boolean;
   defaultBranch?: string;
   collaborators?: string[];
   project?: Project;
@@ -83,6 +111,7 @@ export interface SpindleDeps {
   fetchImpl?: typeof fetch;
   identity?: SpindleIdentity;
   adminDids?: readonly string[];
+  scheduleBackground?: (promise: Promise<unknown>) => void;
   getRepo?: (repoDid: string, repoName: string) => Promise<SpindleRepoRegistration | null>;
   onRepoDeclared?: (params: {
     declaration: SpindleDeclareRepo;
@@ -103,6 +132,7 @@ export interface SpindleDeps {
     originalEvaluation: Evaluation;
     project: Project;
     jobId?: string;
+    workflows?: readonly string[];
     callerDid: string;
   }) => Promise<{ evaluation: Evaluation; created: boolean }>;
   onCancel?: (params: {
@@ -150,20 +180,21 @@ interface ProjectLookupRow {
   visibility: Project["visibility"];
   enabled: number;
   knot_did: string | null;
+  repo_did: string | null;
+  default_branch_confirmed: number;
   created_at: number;
   updated_at: number;
 }
 
-const maxSpindleJsonBytes = 256 * 1024;
-const maxVisibilityScanPages = 5;
-
-const defaultQueryLimit = 20;
-const maxQueryLimit = 100;
-const maxCommitsFilter = 50;
-const maxWorkflowFilters = 25;
-const maxInClauseParams = 80;
-const maxTotalBackfillChunks = 500;
-const maxTotalBackfillBytes = 2 * 1024 * 1024;
+interface WorkflowBuildRow {
+  id: string;
+  evaluation_id: string;
+  attr_path: string;
+  system: string;
+  status: BuildStatus;
+  created_at: number;
+  finished_at: number | null;
+}
 
 interface LogChunkJoinRow {
   id: number;
@@ -174,19 +205,6 @@ interface LogChunkJoinRow {
   payload: Uint8Array | ArrayBuffer;
   byte_length: number;
   created_at: number;
-}
-
-function mapChunkRow(row: LogChunkJoinRow): LogChunkRecord {
-  return {
-    id: row.id,
-    buildId: row.build_id,
-    attemptId: row.attempt_id,
-    stream: row.stream,
-    encoding: row.encoding,
-    payload: row.payload instanceof Uint8Array ? row.payload : new Uint8Array(row.payload),
-    byteLength: row.byte_length,
-    createdAt: row.created_at,
-  };
 }
 
 interface EvalBindingQueryRow {
@@ -204,6 +222,85 @@ interface EvalBindingQueryRow {
   pull_rkey: string | null;
   external_ref: string | null;
   created_at: number;
+}
+
+interface SecretMetadataRow {
+  secret_key: string;
+  created_by: string;
+  created_at: number;
+}
+
+// Explicitly omit flake_lock so list and detail queries never materialize large lock blobs
+const evaluationSelectColumns =
+  "e.id, e.project_id, e.jobset_id, e.commit_sha, e.run_seq, e.git_ref, e.flake_ref, e.status, e.trust_tier, e.eval_error, e.started_at, e.finished_at, e.created_at";
+
+const maxSpindleJsonBytes = 256 * 1024;
+const maxVisibilityScanPages = 5;
+const maxOwnerCacheEntries = 512;
+const maxSecretsPerRepo = 100;
+
+const defaultQueryLimit = 30;
+const maxQueryLimit = 250;
+const maxCommitsFilter = 50;
+const maxWorkflowFilters = 25;
+const maxInClauseParams = 80;
+const logChunkPageSize = 32;
+const maxTotalBackfillChunks = 500;
+const maxTotalBackfillBytes = 2 * 1024 * 1024;
+
+const spindleCorsHeaders: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type",
+  "Access-Control-Max-Age": "86400",
+  Vary: "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+};
+
+function createCorsMiddleware() {
+  return async (
+    c: {
+      req: { method: string };
+      res: Response;
+      header: (name: string, value: string) => void;
+    },
+    next: () => Promise<void>,
+  ): Promise<Response | void> => {
+    if (c.req.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: spindleCorsHeaders });
+    }
+    await next();
+    // WebSocket 101 upgrades have immutable headers in workerd
+    if (c.res.status === 101) {
+      return;
+    }
+    for (const [headerName, headerValue] of Object.entries(spindleCorsHeaders)) {
+      c.header(headerName, headerValue);
+    }
+  };
+}
+
+function mapChunkRow(row: LogChunkJoinRow): LogChunkRecord {
+  return {
+    id: row.id,
+    buildId: row.build_id,
+    attemptId: row.attempt_id,
+    stream: row.stream,
+    encoding: row.encoding,
+    payload: row.payload instanceof Uint8Array ? row.payload : new Uint8Array(row.payload),
+    byteLength: row.byte_length,
+    createdAt: row.created_at,
+  };
+}
+
+function mapWorkflowBuildRow(row: WorkflowBuildRow): WorkflowBuildItem {
+  return {
+    id: row.id,
+    attrPath: row.attr_path,
+    system: row.system,
+    status: row.status,
+    createdAt: row.created_at,
+    finishedAt: row.finished_at,
+  };
 }
 
 async function listEvalBindingsBatch(
@@ -246,6 +343,122 @@ async function listEvalBindingsBatch(
             };
       const existing = result.get(row.evaluation_id) ?? [];
       existing.push(binding);
+      result.set(row.evaluation_id, existing);
+    }
+  }
+  return result;
+}
+
+interface CollapsedSystemBuildRow {
+  evaluation_id: string;
+  system: string;
+  min_created_at: number;
+  max_finished_at: number | null;
+  unfinished_count: number;
+  max_priority: number;
+}
+
+function workflowStatusFromSqlPriority(priority: number): SpindleWorkflowStatus {
+  switch (priority) {
+    case 7:
+      return "running";
+    case 6:
+      return "pending";
+    case 5:
+      return "blocked";
+    case 4:
+      return "failed";
+    case 2:
+      return "cancelled";
+    default:
+      return "success";
+  }
+}
+
+async function listWorkflowViewsBatch(
+  db: SqlDatabase,
+  evaluationIds: readonly string[],
+): Promise<Map<string, SpindleWorkflowView[]>> {
+  const result = new Map<string, SpindleWorkflowView[]>();
+  const smallEvalIds: string[] = [];
+  const largeEvalIds: string[] = [];
+
+  // Count builds per evaluation first so large (>15) evaluations aggregate in SQL instead of transferring all rows
+  for (let offset = 0; offset < evaluationIds.length; offset += maxInClauseParams) {
+    const batchIds = evaluationIds.slice(offset, offset + maxInClauseParams);
+    const placeholders = batchIds.map(() => "?").join(", ");
+    const counts = await db.all<{ evaluation_id: string; cnt: number }>(
+      `SELECT evaluation_id, COUNT(*) AS cnt
+       FROM builds
+       WHERE evaluation_id IN (${placeholders})
+       GROUP BY evaluation_id`,
+      batchIds,
+    );
+    for (const row of counts) {
+      const count = Number(row.cnt);
+      if (count > spindleCollapsedBuildThreshold) {
+        largeEvalIds.push(row.evaluation_id);
+      } else if (count > 0) {
+        smallEvalIds.push(row.evaluation_id);
+      }
+    }
+  }
+
+  for (let offset = 0; offset < smallEvalIds.length; offset += maxInClauseParams) {
+    const batchIds = smallEvalIds.slice(offset, offset + maxInClauseParams);
+    const placeholders = batchIds.map(() => "?").join(", ");
+    const rows = await db.all<WorkflowBuildRow>(
+      `SELECT id, evaluation_id, attr_path, system, status, created_at, finished_at
+       FROM builds
+       WHERE evaluation_id IN (${placeholders})
+       ORDER BY attr_path ASC, system ASC, id ASC`,
+      batchIds,
+    );
+    const buildsByEval = new Map<string, WorkflowBuildItem[]>();
+    for (const row of rows) {
+      const existing = buildsByEval.get(row.evaluation_id) ?? [];
+      existing.push(mapWorkflowBuildRow(row));
+      buildsByEval.set(row.evaluation_id, existing);
+    }
+    for (const [evalId, builds] of buildsByEval) {
+      result.set(evalId, assignWorkflowsAndSteps(builds).workflows);
+    }
+  }
+
+  for (let offset = 0; offset < largeEvalIds.length; offset += maxInClauseParams) {
+    const batchIds = largeEvalIds.slice(offset, offset + maxInClauseParams);
+    const placeholders = batchIds.map(() => "?").join(", ");
+    const rows = await db.all<CollapsedSystemBuildRow>(
+      `SELECT evaluation_id, system,
+              MIN(created_at) AS min_created_at,
+              MAX(finished_at) AS max_finished_at,
+              SUM(CASE WHEN finished_at IS NULL THEN 1 ELSE 0 END) AS unfinished_count,
+              MAX(CASE status
+                WHEN 'running' THEN 7
+                WHEN 'queued' THEN 6
+                WHEN 'blocked' THEN 5
+                WHEN 'failed_build' THEN 4
+                WHEN 'aborted_infra' THEN 4
+                WHEN 'dependency_failed' THEN 4
+                WHEN 'cancelled' THEN 2
+                ELSE 1
+              END) AS max_priority
+       FROM builds
+       WHERE evaluation_id IN (${placeholders})
+       GROUP BY evaluation_id, system
+       ORDER BY evaluation_id ASC, system ASC`,
+      batchIds,
+    );
+    for (const row of rows) {
+      const existing = result.get(row.evaluation_id) ?? [];
+      existing.push({
+        id: sanitizeWorkflowId(row.system),
+        status: workflowStatusFromSqlPriority(Number(row.max_priority)),
+        startedAt: new Date(row.min_created_at).toISOString(),
+        ...(Number(row.unfinished_count) === 0 && row.max_finished_at !== null
+          ? { finishedAt: new Date(row.max_finished_at).toISOString() }
+          : {}),
+      });
       result.set(row.evaluation_id, existing);
     }
   }
@@ -347,6 +560,8 @@ function mapProjectRow(row: ProjectLookupRow): Project {
     visibility: row.visibility,
     enabled: row.enabled === 1,
     knotDid: row.knot_did,
+    repoDid: row.repo_did,
+    defaultBranchConfirmed: row.default_branch_confirmed === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -388,19 +603,9 @@ function decodePipelineCursor(raw: string): { createdAt: number; id: string } | 
 
 function collectMultiParam(single: string | undefined, repeated: string[] | undefined): string[] {
   const values: string[] = [];
-  if (repeated && repeated.length > 0) {
-    for (const item of repeated) {
-      for (const part of item.split(",")) {
-        const trimmed = part.trim();
-        if (trimmed.length > 0) {
-          values.push(trimmed);
-        }
-      }
-    }
-    return values;
-  }
-  if (single) {
-    for (const part of single.split(",")) {
+  const source = repeated && repeated.length > 0 ? repeated : single ? [single] : [];
+  for (const item of source) {
+    for (const part of item.split(",")) {
       const trimmed = part.trim();
       if (trimmed.length > 0) {
         values.push(trimmed);
@@ -415,25 +620,59 @@ function buildTriggerSqlCondition(triggers: readonly string[]): string | null {
     return null;
   }
   const pullCond =
-    "EXISTS (SELECT 1 FROM eval_bindings b WHERE b.evaluation_id = e.id AND (b.pull_rkey IS NOT NULL OR b.pr_number IS NOT NULL))";
+    "EXISTS (SELECT 1 FROM eval_bindings b WHERE b.evaluation_id = e.id AND (b.pull_rkey IS NOT NULL OR b.pr_number IS NOT NULL OR b.external_ref LIKE 'pull_request:%'))";
   const manualCond =
     "EXISTS (SELECT 1 FROM eval_bindings b WHERE b.evaluation_id = e.id AND (b.external_ref = 'manual' OR b.external_ref LIKE 'manual:%'))";
   const tagCond = "(e.git_ref IS NOT NULL AND e.git_ref LIKE 'refs/tags/%')";
   const pushCond = `(NOT ${pullCond} AND NOT ${manualCond} AND NOT ${tagCond})`;
   const parts: string[] = [];
   for (const trigger of triggers) {
-    if (trigger === "pull_request") {
+    if (trigger === "pull_request" || trigger === spindleTriggerPullRequest) {
       parts.push(pullCond);
-    } else if (trigger === "manual" || trigger === "workflow_dispatch") {
+    } else if (
+      trigger === "manual" ||
+      trigger === "workflow_dispatch" ||
+      trigger === spindleTriggerManual
+    ) {
       parts.push(manualCond);
     } else if (trigger === "tag") {
       parts.push(tagCond);
-    } else if (trigger === "push") {
+    } else if (trigger === "push" || trigger === spindleTriggerPush) {
       parts.push(pushCond);
     }
   }
   // An unrecognized trigger filter matches no pipelines
   return parts.length > 0 ? `(${parts.join(" OR ")})` : "0 = 1";
+}
+
+function readOptionalString(record: Record<string, unknown>, key: string): string | undefined {
+  const value = record[key];
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function readNestedString(
+  record: Record<string, unknown>,
+  parentKey: string,
+  childKey: string,
+): string | undefined {
+  const parent = record[parentKey];
+  if (typeof parent !== "object" || parent === null || Array.isArray(parent)) {
+    return undefined;
+  }
+  return readOptionalString(parent as Record<string, unknown>, childKey);
+}
+
+function repoMatchesProject(parsed: ParsedRepoIdentifier, project: Project): boolean {
+  if (parsed.kind === "bare") {
+    if (project.repoDid === parsed.did) {
+      return true;
+    }
+    return project.forge === "tangled" && parseSlugToRepo(project.slug).did === parsed.did;
+  }
+  if (project.slug === buildTangledProjectSlug(parsed.did, parsed.name)) {
+    return true;
+  }
+  return project.repoDid === parsed.did && parseSlugToRepo(project.slug).name === parsed.name;
 }
 
 async function resolveSpindleIdentity(
@@ -469,9 +708,10 @@ async function findEvaluationWithProject(
   db: SqlDatabase,
   pipelineId: string,
 ): Promise<{ evaluation: Evaluation; project: Project } | null> {
-  const evalRow = await db.first<EvaluationLookupRow>("SELECT * FROM evaluations WHERE id = ?", [
-    pipelineId,
-  ]);
+  const evalRow = await db.first<EvaluationLookupRow>(
+    `SELECT ${evaluationSelectColumns} FROM evaluations e WHERE e.id = ?`,
+    [pipelineId],
+  );
   if (!evalRow) {
     return null;
   }
@@ -484,9 +724,24 @@ async function findEvaluationWithProject(
   return { evaluation: mapEvaluationRow(evalRow), project: mapProjectRow(projectRow) };
 }
 
+function hasMixedKeys(
+  rawValue: unknown,
+  tangledKeys: readonly string[],
+  legacyKeys: readonly string[],
+): boolean {
+  if (typeof rawValue !== "object" || rawValue === null || Array.isArray(rawValue)) {
+    return false;
+  }
+  const record = rawValue as Record<string, unknown>;
+  const hasTangled = tangledKeys.some((key) => record[key] !== undefined);
+  const hasLegacy = legacyKeys.some((key) => record[key] !== undefined);
+  return hasTangled && hasLegacy;
+}
+
 async function parseJsonBody<T>(
   request: Request,
   schema: v.BaseSchema<unknown, T, v.BaseIssue<unknown>>,
+  mixedCheck?: { tangledKeys: readonly string[]; legacyKeys: readonly string[] },
 ): Promise<
   { ok: true; data: T } | { ok: false; status: 400 | 413; error: string; message: string }
 > {
@@ -497,6 +752,14 @@ async function parseJsonBody<T>(
       status: bodyResult.status,
       error: bodyResult.status === 413 ? "PayloadTooLarge" : "InvalidJson",
       message: bodyResult.error,
+    };
+  }
+  if (mixedCheck && hasMixedKeys(bodyResult.value, mixedCheck.tangledKeys, mixedCheck.legacyKeys)) {
+    return {
+      ok: false,
+      status: 400,
+      error: "InvalidRequest",
+      message: "Request must not mix Tangled 1.20+ and legacy payload fields",
     };
   }
   const parsed = v.safeParse(schema, bodyResult.value);
@@ -511,6 +774,18 @@ async function parseJsonBody<T>(
   return { ok: true, data: parsed.output };
 }
 
+interface ResolvedRepo {
+  repoDid: string;
+  ownerDid: string | undefined;
+  name: string;
+  knot: string | undefined;
+  knotDid: string | null;
+  repoAdmitted: boolean;
+  defaultBranch: string;
+  collaborators?: string[];
+  project?: Project;
+}
+
 export function createSpindleRoutes(deps: SpindleDeps): Hono {
   const app = new Hono();
   const resolveDidKeys =
@@ -520,7 +795,18 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       fetchImpl: deps.fetchImpl,
     });
   const declaredRepos = new Map<string, SpindleRepoRegistration>();
+  const ownerDidByRepoDid = new Map<string, string>();
   let cachedIdentity: Promise<SpindleIdentity | null> | null = null;
+
+  const rememberOwnerDid = (repoDid: string, ownerDid: string) => {
+    if (ownerDidByRepoDid.size >= maxOwnerCacheEntries) {
+      const oldestKey = ownerDidByRepoDid.keys().next().value;
+      if (oldestKey !== undefined) {
+        ownerDidByRepoDid.delete(oldestKey);
+      }
+    }
+    ownerDidByRepoDid.set(repoDid, ownerDid);
+  };
 
   const getIdentity = (): Promise<SpindleIdentity | null> => {
     if (!cachedIdentity) {
@@ -542,40 +828,159 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     return null;
   };
 
-  const resolveRepoRegistration = async (
+  const getSpindleHostname = (): string | null =>
+    deps.identity?.hostname ?? deps.config.spindle.hostname ?? null;
+
+  const corsMiddleware = createCorsMiddleware();
+  app.use("/.well-known/did.json", corsMiddleware);
+  app.use("/_health", corsMiddleware);
+  app.use("/xrpc/*", corsMiddleware);
+
+  const resolveQualifiedRepo = async (
     repoDid: string,
     repoName: string,
-  ): Promise<SpindleRepoRegistration | null> => {
+  ): Promise<ResolvedRepo | null> => {
     const slug = buildTangledProjectSlug(repoDid, repoName);
     if (deps.getRepo) {
       const provided = await deps.getRepo(repoDid, repoName);
       if (provided) {
-        return provided;
+        return {
+          repoDid: provided.did,
+          ownerDid: provided.ownerDid ?? provided.did,
+          name: provided.name,
+          knot: provided.knot,
+          knotDid: provided.knotDid ?? normalizeKnotDid(provided.knot),
+          repoAdmitted: provided.repoAdmitted ?? false,
+          defaultBranch: provided.defaultBranch ?? "main",
+          collaborators: provided.collaborators,
+          project: provided.project,
+        };
       }
     }
     const cached = declaredRepos.get(slug);
     if (cached) {
-      return cached;
+      return {
+        repoDid: cached.did,
+        ownerDid: cached.ownerDid ?? cached.did,
+        name: cached.name,
+        knot: cached.knot,
+        knotDid: cached.knotDid ?? normalizeKnotDid(cached.knot),
+        repoAdmitted: cached.repoAdmitted ?? false,
+        defaultBranch: cached.defaultBranch ?? "main",
+        collaborators: cached.collaborators,
+        project: cached.project,
+      };
     }
     const project = await getProjectBySlug(deps.db, slug);
     if (!project) {
       return null;
     }
-    const knot = extractKnotFromRepoUrl(project.repoUrl);
-    if (!knot) {
-      return null;
-    }
+    const knot = extractKnotFromRepoUrl(project.repoUrl) ?? undefined;
+    const knotDid = project.knotDid ?? (knot ? normalizeKnotDid(knot) : null);
     return {
-      did: repoDid,
+      repoDid: project.repoDid ?? repoDid,
+      ownerDid: ownerDidByRepoDid.get(project.repoDid ?? repoDid) ?? repoDid,
       name: repoName,
       knot: project.knotDid ?? knot,
-      knotDid: project.knotDid ?? normalizeKnotDid(knot),
+      knotDid,
+      repoAdmitted: true,
       defaultBranch: project.defaultBranch,
       project,
     };
   };
 
-  const authenticate = async (authorizationHeader: string | undefined, expectedLxm: string) => {
+  const resolveBareRepoDid = async (repoDid: string): Promise<ResolvedRepo | null> => {
+    const existing = await getProjectByRepoDid(deps.db, repoDid);
+    if (existing) {
+      const parsedSlug = parseSlugToRepo(existing.slug);
+      const ownerDid =
+        ownerDidByRepoDid.get(repoDid) ??
+        (existing.forge === "tangled" ? parsedSlug.did : undefined);
+      const knotFromUrl =
+        existing.forge === "tangled" ? extractKnotFromRepoUrl(existing.repoUrl) : null;
+      const knot = existing.knotDid ?? knotFromUrl ?? undefined;
+      const knotDid = existing.knotDid ?? (knotFromUrl ? normalizeKnotDid(knotFromUrl) : null);
+      return {
+        repoDid,
+        ownerDid,
+        name: parsedSlug.name,
+        knot,
+        knotDid,
+        repoAdmitted: true,
+        defaultBranch: existing.defaultBranch,
+        project: existing,
+      };
+    }
+    const manifestResolved = await resolveRepoFromManifest({
+      db: deps.db,
+      config: deps.config,
+      repoDid,
+      spindleDid: getExpectedAudience(),
+      spindleHostname: getSpindleHostname(),
+      adminDids: deps.adminDids,
+      fetchImpl: deps.fetchImpl,
+    });
+    if (!manifestResolved) {
+      return null;
+    }
+    rememberOwnerDid(manifestResolved.repoDid, manifestResolved.ownerDid);
+    return {
+      repoDid: manifestResolved.repoDid,
+      ownerDid: manifestResolved.ownerDid,
+      name: manifestResolved.repoName,
+      knot: manifestResolved.knotHost ?? undefined,
+      knotDid: manifestResolved.knotDid,
+      repoAdmitted: true,
+      defaultBranch: manifestResolved.project.defaultBranch,
+      project: manifestResolved.project,
+    };
+  };
+
+  const resolveRepoByParam = async (rawRepo: string): Promise<ResolvedRepo | null> => {
+    const parsed = parseRepoIdentifier(rawRepo);
+    if (!parsed) {
+      return null;
+    }
+    if (parsed.kind === "qualified") {
+      return resolveQualifiedRepo(parsed.did, parsed.name);
+    }
+    return resolveBareRepoDid(parsed.did);
+  };
+
+  const resolveRepoForProject = async (project: Project): Promise<ResolvedRepo> => {
+    const parsedSlug = parseSlugToRepo(project.slug);
+    if (project.forge === "tangled") {
+      const resolved = await resolveQualifiedRepo(parsedSlug.did, parsedSlug.name);
+      if (resolved) {
+        return {
+          ...resolved,
+          repoDid: project.repoDid ?? resolved.repoDid,
+          project: resolved.project ?? project,
+        };
+      }
+    }
+    const repoDid = project.repoDid ?? parsedSlug.did;
+    const knotFromUrl =
+      project.forge === "tangled" ? extractKnotFromRepoUrl(project.repoUrl) : null;
+    return {
+      repoDid,
+      ownerDid:
+        ownerDidByRepoDid.get(repoDid) ??
+        (project.forge === "tangled" ? parsedSlug.did : undefined),
+      name: parsedSlug.name,
+      knot: project.knotDid ?? knotFromUrl ?? undefined,
+      knotDid: project.knotDid ?? (knotFromUrl ? normalizeKnotDid(knotFromUrl) : null),
+      repoAdmitted: true,
+      defaultBranch: project.defaultBranch,
+      project,
+    };
+  };
+
+  const authenticate = async (
+    authorizationHeader: string | undefined,
+    expectedLxm: string,
+    explicitToken?: string,
+  ) => {
     const audience = getExpectedAudience();
     if (!audience) {
       return {
@@ -587,6 +992,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     }
     return verifySpindleServiceAuth({
       authorizationHeader,
+      token: explicitToken,
       expectedAudience: audience,
       expectedLxm,
       resolveDidKeys,
@@ -595,11 +1001,14 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
   };
 
   const ensureProjectAndJobset = async (
-    repo: SpindleRepoRegistration,
+    repo: ResolvedRepo,
     jobsetName: string,
     branch: string | null,
   ): Promise<{ project: Project; jobsetId: string }> => {
-    const slug = buildTangledProjectSlug(repo.did, repo.name);
+    const slug = buildTangledProjectSlug(repo.ownerDid ?? repo.repoDid, repo.name);
+    const repoUrl = repo.knot
+      ? deriveKnotRepoUrl(repo.knot, repo.repoDid, repo.name)
+      : `https://tangled.org/${repo.repoDid}/${repo.name}`;
     const project =
       repo.project ??
       (await getProjectBySlug(deps.db, slug)) ??
@@ -607,8 +1016,9 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
         slug,
         displayName: repo.name,
         forge: "tangled",
-        repoUrl: deriveKnotRepoUrl(repo.knot, repo.did, repo.name),
-        defaultBranch: repo.defaultBranch ?? "main",
+        repoUrl,
+        defaultBranch: repo.defaultBranch,
+        knotDid: repo.knotDid,
       }));
     const jobset = await upsertJobset(deps.db, {
       projectId: project.id,
@@ -616,6 +1026,60 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       branch: branch ?? project.defaultBranch,
     });
     return { project, jobsetId: jobset.id };
+  };
+
+  const authorizePrivateProjectRead = async (params: {
+    project: Project;
+    authorizationHeader: string | undefined;
+    subprotocolToken?: string | undefined;
+    lxm: string;
+    authenticatedDid?: string;
+  }): Promise<
+    { ok: true } | { ok: false; status: 401 | 403 | 404 | 503; error: string; message: string }
+  > => {
+    if (params.project.visibility !== "private") {
+      return { ok: true };
+    }
+    let callerDid = params.authenticatedDid;
+    if (!callerDid) {
+      if (!params.authorizationHeader && !params.subprotocolToken) {
+        return {
+          ok: false,
+          status: 404,
+          error: "RepoNotFound",
+          message: "Repository not found",
+        };
+      }
+      const auth = await authenticate(
+        params.authorizationHeader,
+        params.lxm,
+        params.subprotocolToken,
+      );
+      if (!auth.ok) {
+        return auth;
+      }
+      callerDid = auth.did;
+    }
+    const repo = await resolveRepoForProject(params.project);
+    const allowed = isCallerAuthorizedForRepo({
+      callerDid,
+      repoDid: repo.repoDid,
+      ownerDid: repo.ownerDid,
+      repoAdmitted: repo.repoAdmitted,
+      collaborators: repo.collaborators,
+      adminDids: deps.adminDids,
+      admission: deps.config.spindle.admission,
+      allowedDids: deps.config.spindle.allowedDids,
+    });
+    if (!allowed) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Forbidden",
+        message: "Caller is not authorized to read this private repository",
+      };
+    }
+    return { ok: true };
   };
 
   app.get("/.well-known/did.json", async (c) => {
@@ -651,17 +1115,160 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     if (!auth.ok) {
       return c.json({ error: auth.error, message: auth.message }, auth.status);
     }
-    const body = await parseJsonBody(c.req.raw, spindleNotifyEventSchema);
+    const body = await parseJsonBody(c.req.raw, spindleNotifyEventSchema, {
+      tangledKeys: ["event"],
+      legacyKeys: ["kind", "did"],
+    });
     if (!body.ok) {
       return c.json({ error: body.error, message: body.message }, body.status);
     }
-    const event = body.data;
-    const repoDid = event.repo?.did ?? event.did;
-    const repoName = event.repo?.name;
+    const payload = body.data;
+
+    if ("event" in payload) {
+      if (!parseRepoIdentifier(payload.repo)) {
+        return c.json({ error: "InvalidRequest", message: "Invalid 'repo' identifier" }, 400);
+      }
+      const repo = await resolveRepoByParam(payload.repo);
+      if (!repo) {
+        return c.json(
+          { error: "RepoNotFound", message: "Repository is not indexed on this spindle" },
+          404,
+        );
+      }
+      const eventObj = payload.event as Record<string, unknown>;
+      const eventType = payload.event.$type;
+      let commitSha: string | undefined;
+      let gitRef: string | null = readOptionalString(eventObj, "ref") ?? null;
+      let pullRkey: string | null = null;
+      let trustTier: Evaluation["trustTier"] = "trusted_only";
+      let externalRef: string;
+
+      if (eventType === spindleTriggerManual) {
+        const allowed = isCallerAuthorizedForRepo({
+          callerDid: auth.did,
+          repoDid: repo.repoDid,
+          ownerDid: repo.ownerDid,
+          repoAdmitted: repo.repoAdmitted,
+          collaborators: repo.collaborators,
+          adminDids: deps.adminDids,
+          admission: deps.config.spindle.admission,
+          allowedDids: deps.config.spindle.allowedDids,
+        });
+        if (!allowed) {
+          return c.json(
+            { error: "Forbidden", message: "Caller is not authorized for this repository" },
+            403,
+          );
+        }
+        commitSha =
+          readOptionalString(eventObj, "commit") ??
+          readOptionalString(eventObj, "rev") ??
+          readOptionalString(eventObj, "sha") ??
+          readOptionalString(eventObj, "head");
+        if (!commitSha && repo.knot) {
+          commitSha =
+            (await fetchKnotBranchHeadCommit({
+              knot: repo.knot,
+              repoDid: repo.repoDid,
+              preferredBranch: gitRef ?? repo.defaultBranch,
+              fetchImpl: deps.fetchImpl,
+            })) ?? undefined;
+        }
+        commitSha = commitSha ?? gitRef ?? repo.defaultBranch;
+        externalRef = `manual:${auth.did}`;
+      } else if (eventType === spindleTriggerPush) {
+        if (!repo.knotDid || auth.did !== repo.knotDid) {
+          return c.json(
+            {
+              error: "Forbidden",
+              message: `Event issuer ${auth.did} does not match configured knot DID ${repo.knotDid ?? "<none>"}`,
+            },
+            403,
+          );
+        }
+        commitSha =
+          readOptionalString(eventObj, "newSha") ??
+          readOptionalString(eventObj, "commit") ??
+          readOptionalString(eventObj, "rev") ??
+          readOptionalString(eventObj, "sha") ??
+          readOptionalString(eventObj, "head") ??
+          readOptionalString(eventObj, "rkey");
+        externalRef = `push:${readOptionalString(eventObj, "rkey") ?? commitSha ?? "head"}`;
+      } else {
+        if (!repo.knotDid || auth.did !== repo.knotDid) {
+          return c.json(
+            {
+              error: "Forbidden",
+              message: `Event issuer ${auth.did} does not match configured knot DID ${repo.knotDid ?? "<none>"}`,
+            },
+            403,
+          );
+        }
+        trustTier = "ephemeral_sandboxed";
+        commitSha =
+          readNestedString(eventObj, "source", "sha") ??
+          readOptionalString(eventObj, "commit") ??
+          readOptionalString(eventObj, "rev") ??
+          readOptionalString(eventObj, "sha") ??
+          readOptionalString(eventObj, "head") ??
+          readOptionalString(eventObj, "rkey");
+        gitRef = gitRef ?? readNestedString(eventObj, "target", "branch") ?? null;
+        pullRkey =
+          readOptionalString(eventObj, "pullRkey") ?? readOptionalString(eventObj, "rkey") ?? null;
+        externalRef = `pull_request:${pullRkey ?? commitSha ?? "pr"}`;
+      }
+      if (!commitSha) {
+        return c.json(
+          { error: "InvalidRequest", message: "Event must include a commit identifier" },
+          400,
+        );
+      }
+
+      const { project, jobsetId } = await ensureProjectAndJobset(
+        repo,
+        pullRkey ? `pull-${pullRkey}` : "default",
+        gitRef,
+      );
+      const { evaluation, created } = await findOrCreateEvaluation(deps.db, {
+        projectId: project.id,
+        jobsetId,
+        commitSha,
+        gitRef,
+        trustTier,
+      });
+      await addEvalBinding(deps.db, {
+        evaluationId: evaluation.id,
+        platform: "tangled",
+        repoDid: repo.repoDid,
+        repoName: repo.name,
+        pipelineId: evaluation.id,
+        pullRkey,
+        externalRef,
+      });
+      await deps.onPipelineRequested?.({
+        evaluation,
+        created,
+        project,
+        event: payload,
+        repo: { did: repo.repoDid, name: repo.name, knot: repo.knot },
+        callerDid: auth.did,
+      });
+      return c.json({
+        ci: { pipelines: [evaluation.id] },
+        evaluationId: evaluation.id,
+        pipelineId: evaluation.id,
+        created,
+        deduplicated: !created,
+        status: evaluation.status,
+      });
+    }
+
+    const repoDid = payload.repo?.did ?? payload.did;
+    const repoName = payload.repo?.name;
     if (!repoName) {
       return c.json({ error: "InvalidRequest", message: "Event must include repo.name" }, 400);
     }
-    const repo = await resolveRepoRegistration(repoDid, repoName);
+    const repo = await resolveQualifiedRepo(repoDid, repoName);
     if (!repo) {
       return c.json(
         { error: "RepoNotFound", message: `Repository ${repoDid}/${repoName} is not registered` },
@@ -669,10 +1276,12 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       );
     }
 
-    if (event.kind === "manual" || event.kind === "workflow_dispatch") {
+    if (payload.kind === "manual" || payload.kind === "workflow_dispatch") {
       const allowed = isCallerAuthorizedForRepo({
         callerDid: auth.did,
-        repoDid: repo.did,
+        repoDid: repo.repoDid,
+        ownerDid: repo.ownerDid,
+        repoAdmitted: repo.repoAdmitted,
         collaborators: repo.collaborators,
         adminDids: deps.adminDids,
         admission: deps.config.spindle.admission,
@@ -684,20 +1293,17 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
           403,
         );
       }
-    } else {
-      const expectedKnotDid = repo.knotDid ?? normalizeKnotDid(repo.knot);
-      if (auth.did !== expectedKnotDid) {
-        return c.json(
-          {
-            error: "Forbidden",
-            message: `Event issuer ${auth.did} does not match configured knot DID ${expectedKnotDid}`,
-          },
-          403,
-        );
-      }
+    } else if (!repo.knotDid || auth.did !== repo.knotDid) {
+      return c.json(
+        {
+          error: "Forbidden",
+          message: `Event issuer ${auth.did} does not match configured knot DID ${repo.knotDid ?? "<none>"}`,
+        },
+        403,
+      );
     }
 
-    const commitSha = event.rev ?? event.rkey;
+    const commitSha = payload.rev ?? payload.rkey;
     if (!commitSha) {
       return c.json(
         {
@@ -709,39 +1315,42 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     }
     const { project, jobsetId } = await ensureProjectAndJobset(
       repo,
-      event.pullRkey ? `pull-${event.pullRkey}` : "default",
-      event.ref ?? null,
+      payload.pullRkey ? `pull-${payload.pullRkey}` : "default",
+      payload.ref ?? null,
     );
     const { evaluation, created } = await findOrCreateEvaluation(deps.db, {
       projectId: project.id,
       jobsetId,
       commitSha,
-      gitRef: event.ref ?? null,
+      gitRef: payload.ref ?? null,
       trustTier:
-        event.kind === "pull_request" || event.pullRkey ? "ephemeral_sandboxed" : "trusted_only",
+        payload.kind === "pull_request" || payload.pullRkey
+          ? "ephemeral_sandboxed"
+          : "trusted_only",
     });
     const externalRef =
-      event.kind === "manual" || event.kind === "workflow_dispatch"
+      payload.kind === "manual" || payload.kind === "workflow_dispatch"
         ? `manual:${auth.did}`
-        : `${event.kind}:${event.rkey ?? commitSha}`;
+        : `${payload.kind}:${payload.rkey ?? commitSha}`;
     await addEvalBinding(deps.db, {
       evaluationId: evaluation.id,
       platform: "tangled",
-      repoDid: repo.did,
+      repoDid: repo.repoDid,
       repoName: repo.name,
       pipelineId: evaluation.id,
-      pullRkey: event.pullRkey ?? null,
+      pullRkey: payload.pullRkey ?? null,
       externalRef,
     });
     await deps.onPipelineRequested?.({
       evaluation,
       created,
       project,
-      event,
-      repo: { did: repo.did, name: repo.name, knot: repo.knot },
+      event: payload,
+      repo: { did: repo.repoDid, name: repo.name, knot: repo.knot },
       callerDid: auth.did,
     });
     return c.json({
+      ci: { pipelines: [evaluation.id] },
       evaluationId: evaluation.id,
       pipelineId: evaluation.id,
       created,
@@ -755,11 +1364,47 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     if (!auth.ok) {
       return c.json({ error: auth.error, message: auth.message }, auth.status);
     }
-    const body = await parseJsonBody(c.req.raw, spindleDeclareRepoSchema);
+    const body = await parseJsonBody(c.req.raw, spindleDeclareRepoSchema, {
+      tangledKeys: ["repo"],
+      legacyKeys: ["did", "name", "knot", "rkey", "defaultBranch", "secret"],
+    });
     if (!body.ok) {
       return c.json({ error: body.error, message: body.message }, body.status);
     }
     const declaration = body.data;
+    const isAdmin = deps.adminDids?.includes(auth.did) ?? false;
+
+    if ("repo" in declaration) {
+      if (!parseRepoIdentifier(declaration.repo)) {
+        return c.json({ error: "InvalidRequest", message: "Invalid 'repo' identifier" }, 400);
+      }
+      const repo = await resolveRepoByParam(declaration.repo);
+      if (!repo || !repo.project) {
+        return c.json(
+          { error: "RepoNotFound", message: "Repository is not indexed on this spindle" },
+          404,
+        );
+      }
+      const allowed = isCallerAuthorizedForRepo({
+        callerDid: auth.did,
+        repoDid: repo.repoDid,
+        ownerDid: repo.ownerDid,
+        repoAdmitted: repo.repoAdmitted,
+        adminDids: deps.adminDids,
+        admission: deps.config.spindle.admission,
+        allowedDids: deps.config.spindle.allowedDids,
+        ownerOnly: true,
+      });
+      if (!allowed) {
+        return c.json(
+          { error: "Forbidden", message: "Only repository owner may declare repo" },
+          403,
+        );
+      }
+      await deps.onRepoDeclared?.({ declaration, project: repo.project, callerDid: auth.did });
+      return c.json({ ok: true });
+    }
+
     const validKnot = validateKnotHostOrDid(declaration.knot);
     if (!validKnot) {
       return c.json(
@@ -767,7 +1412,6 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
         400,
       );
     }
-    const isAdmin = deps.adminDids?.includes(auth.did) ?? false;
     if (auth.did !== declaration.did && !isAdmin) {
       return c.json({ error: "Forbidden", message: "Only repository owner may declare repo" }, 403);
     }
@@ -799,6 +1443,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     });
     declaredRepos.set(slug, {
       did: declaration.did,
+      ownerDid: declaration.did,
       name: declaration.name,
       knot: validKnot,
       knotDid,
@@ -816,17 +1461,64 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     });
   });
 
-  app.get("/xrpc/org.tangled.ci.listWorkflowDefinitions", (c) => {
-    const repoParam = c.req.query("repo");
-    if (repoParam !== undefined && !parseRepoParam(repoParam)) {
-      return c.json({ error: "InvalidRequest", message: "Invalid 'repo' parameter" }, 400);
+  const resolveWorkflowCommit = async (project: Project | null, repo: ResolvedRepo | null) => {
+    if (project) {
+      const latest = await deps.db.first<{ commit_sha: string }>(
+        "SELECT commit_sha FROM evaluations WHERE project_id = ? ORDER BY created_at DESC LIMIT 1",
+        [project.id],
+      );
+      if (latest && isHex40(latest.commit_sha)) {
+        return latest.commit_sha;
+      }
     }
+    if (repo?.knot) {
+      const branchCommit = await fetchKnotBranchHeadCommit({
+        knot: repo.knot,
+        repoDid: repo.repoDid,
+        preferredBranch: project?.defaultBranch ?? repo.defaultBranch,
+        fetchImpl: deps.fetchImpl,
+      });
+      if (branchCommit) {
+        return branchCommit;
+      }
+    }
+    return zeroCommitSha;
+  };
+
+  app.get("/xrpc/org.tangled.ci.listWorkflowDefinitions", async (c) => {
+    const repoParam = c.req.query("repo");
+    let resolvedProject: Project | null = null;
+    let resolvedRepo: ResolvedRepo | null = null;
+    if (repoParam !== undefined) {
+      if (!parseRepoIdentifier(repoParam)) {
+        return c.json({ error: "InvalidRequest", message: "Invalid 'repo' parameter" }, 400);
+      }
+      resolvedRepo = await resolveRepoByParam(repoParam);
+      if (!resolvedRepo) {
+        return c.json(
+          { error: "RepoNotFound", message: "Repository is not indexed on this spindle" },
+          404,
+        );
+      }
+      resolvedProject = resolvedRepo.project ?? null;
+      if (resolvedProject) {
+        const access = await authorizePrivateProjectRead({
+          project: resolvedProject,
+          authorizationHeader: c.req.header("authorization"),
+          lxm: "org.tangled.ci.listWorkflowDefinitions",
+        });
+        if (!access.ok) {
+          return c.json({ error: access.error, message: access.message }, access.status);
+        }
+      }
+    }
+    const commit = await resolveWorkflowCommit(resolvedProject, resolvedRepo);
     return c.json({
-      workflows: [buildWorkflowDefinition(deps.config.publicBaseUrl)],
+      workflows: [buildWorkflowDefinitionView(commit)],
     });
   });
 
-  app.get("/xrpc/org.tangled.ci.getWorkflowDefinition", (c) => {
+  app.get("/xrpc/org.tangled.ci.getWorkflowDefinition", async (c) => {
     const requested = c.req.query("workflow") ?? c.req.query("name") ?? c.req.query("path");
     if (!requested) {
       return c.json(
@@ -838,7 +1530,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       return c.json({ error: "NotFound", message: `Unknown workflow: ${requested}` }, 404);
     }
     return c.json({
-      workflow: buildWorkflowDefinition(deps.config.publicBaseUrl),
+      workflow: buildWorkflowDefinitionView(zeroCommitSha),
     });
   });
 
@@ -855,7 +1547,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       return c.json({ error: body.error, message: body.message }, body.status);
     }
     const payload = body.data;
-    const repo = await resolveRepoRegistration(payload.repo.did, payload.repo.name);
+    const repo = await resolveQualifiedRepo(payload.repo.did, payload.repo.name);
     if (!repo) {
       return c.json(
         {
@@ -867,7 +1559,9 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     }
     const allowed = isCallerAuthorizedForRepo({
       callerDid: auth.did,
-      repoDid: repo.did,
+      repoDid: repo.repoDid,
+      ownerDid: repo.ownerDid,
+      repoAdmitted: repo.repoAdmitted,
       collaborators: repo.collaborators,
       adminDids: deps.adminDids,
       admission: deps.config.spindle.admission,
@@ -879,7 +1573,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
         403,
       );
     }
-    const commitSha = payload.rev ?? payload.ref ?? repo.defaultBranch ?? "HEAD";
+    const commitSha = payload.rev ?? payload.ref ?? repo.defaultBranch;
     const { project, jobsetId } = await ensureProjectAndJobset(
       repo,
       payload.pullRkey ? `pull-${payload.pullRkey}` : "default",
@@ -897,7 +1591,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     await addEvalBinding(deps.db, {
       evaluationId: evaluation.id,
       platform: "tangled",
-      repoDid: repo.did,
+      repoDid: repo.repoDid,
       repoName: repo.name,
       pipelineId: evaluation.id,
       pullRkey: payload.pullRkey ?? null,
@@ -908,7 +1602,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       evaluation,
       created,
       project,
-      repo: { did: repo.did, name: repo.name, knot: repo.knot },
+      repo: { did: repo.repoDid, name: repo.name, knot: repo.knot },
       callerDid: auth.did,
     });
     return c.json({
@@ -922,52 +1616,15 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     });
   });
 
-  const authorizePrivateProjectRead = async (params: {
-    project: Project;
-    authorizationHeader: string | undefined;
-    lxm: string;
-    authenticatedDid?: string;
-  }): Promise<
-    { ok: true } | { ok: false; status: 401 | 403 | 503; error: string; message: string }
-  > => {
-    if (params.project.visibility !== "private") {
-      return { ok: true };
-    }
-    let callerDid = params.authenticatedDid;
-    if (!callerDid) {
-      const auth = await authenticate(params.authorizationHeader, params.lxm);
-      if (!auth.ok) {
-        return auth;
-      }
-      callerDid = auth.did;
-    }
-    const parsedRepo = parseSlugToRepo(params.project.slug);
-    const repo = await resolveRepoRegistration(parsedRepo.did, parsedRepo.name);
-    const allowed = isCallerAuthorizedForRepo({
-      callerDid,
-      repoDid: parsedRepo.did,
-      collaborators: repo?.collaborators,
-      adminDids: deps.adminDids,
-      admission: deps.config.spindle.admission,
-      allowedDids: deps.config.spindle.allowedDids,
-    });
-    if (!allowed) {
-      return {
-        ok: false,
-        status: 403,
-        error: "Forbidden",
-        message: "Caller is not authorized to read this private repository",
-      };
-    }
-    return { ok: true };
-  };
-
   app.get("/xrpc/org.tangled.ci.queryPipelines", async (c) => {
     if (deps.onCatchupSync) {
-      try {
-        await deps.onCatchupSync();
-      } catch (error) {
+      const catchupPromise = deps.onCatchupSync().catch((error) => {
         deps.onCatchupError?.(error);
+      });
+      if (deps.scheduleBackground) {
+        deps.scheduleBackground(catchupPromise);
+      } else {
+        await catchupPromise;
       }
     }
 
@@ -976,26 +1633,28 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     const repoParam = c.req.query("repo");
     let projectFilterId: string | null = null;
     if (repoParam !== undefined) {
-      const parsedRepo = parseRepoParam(repoParam);
-      if (!parsedRepo) {
+      if (!parseRepoIdentifier(repoParam)) {
         return c.json({ error: "InvalidRequest", message: "Invalid 'repo' parameter" }, 400);
       }
-      const project = await getProjectBySlug(
-        deps.db,
-        buildTangledProjectSlug(parsedRepo.did, parsedRepo.name),
-      );
-      if (!project) {
-        return c.json({ pipelines: [] });
+      const resolvedRepo = await resolveRepoByParam(repoParam);
+      if (!resolvedRepo) {
+        return c.json(
+          { error: "RepoNotFound", message: "Repository is not indexed on this spindle" },
+          404,
+        );
+      }
+      if (!resolvedRepo.project) {
+        return c.json({ pipelines: [], total: 0 });
       }
       const access = await authorizePrivateProjectRead({
-        project,
+        project: resolvedRepo.project,
         authorizationHeader,
         lxm: "org.tangled.ci.queryPipelines",
       });
       if (!access.ok) {
         return c.json({ error: access.error, message: access.message }, access.status);
       }
-      projectFilterId = project.id;
+      projectFilterId = resolvedRepo.project.id;
     } else if (authorizationHeader) {
       const auth = await authenticate(authorizationHeader, "org.tangled.ci.queryPipelines");
       if (!auth.ok) {
@@ -1058,11 +1717,17 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       baseConditions.push(triggerCondition);
     }
 
+    const baseWhereClause =
+      baseConditions.length > 0 ? `WHERE ${baseConditions.join(" AND ")}` : "";
+
     type PipelineQueryRow = EvaluationLookupRow & {
       project_slug: string;
+      repo_did: string | null;
+      forge: Project["forge"];
       repo_url: string;
       visibility: Project["visibility"];
     };
+
     const fetchPage = async (cursor: { createdAt: number; id: string } | null) => {
       const conditions = [...baseConditions];
       const params = [...baseParams];
@@ -1072,7 +1737,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       }
       const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
       return deps.db.all<PipelineQueryRow>(
-        `SELECT e.*, p.slug AS project_slug, p.repo_url AS repo_url, p.visibility AS visibility
+        `SELECT ${evaluationSelectColumns}, p.slug AS project_slug, p.repo_did AS repo_did, p.forge AS forge, p.repo_url AS repo_url, p.visibility AS visibility
          FROM evaluations e
          JOIN projects p ON p.id = e.project_id
          ${whereClause}
@@ -1082,9 +1747,54 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       );
     };
 
+    const checkRowVisibility = async (
+      row: {
+        project_slug: string;
+        repo_did: string | null;
+        forge: Project["forge"];
+        visibility: Project["visibility"];
+      },
+      callerDid: string,
+      authCache: Map<string, boolean>,
+    ): Promise<boolean> => {
+      if (row.visibility !== "private") {
+        return true;
+      }
+      const cached = authCache.get(row.project_slug);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const parsedRepo = parseSlugToRepo(row.project_slug);
+      const declared = declaredRepos.get(row.project_slug);
+      const externalRepo =
+        row.forge === "tangled" && deps.getRepo
+          ? await deps.getRepo(parsedRepo.did, parsedRepo.name)
+          : null;
+      const repoDid = row.repo_did ?? externalRepo?.did ?? parsedRepo.did;
+      const ownerDid =
+        ownerDidByRepoDid.get(repoDid) ??
+        externalRepo?.ownerDid ??
+        declared?.ownerDid ??
+        (row.forge === "tangled" ? parsedRepo.did : undefined);
+      const allowed = isCallerAuthorizedForRepo({
+        callerDid,
+        repoDid,
+        ownerDid,
+        repoAdmitted: externalRepo?.repoAdmitted ?? row.repo_did !== null,
+        collaborators: externalRepo?.collaborators ?? declared?.collaborators,
+        adminDids: deps.adminDids,
+        admission: deps.config.spindle.admission,
+        allowedDids: deps.config.spindle.allowedDids,
+      });
+      authCache.set(row.project_slug, allowed);
+      return allowed;
+    };
+
     const visibleRows: PipelineQueryRow[] = [];
     let hasMore = false;
     let nextCursor: string | undefined;
+    let total = 0;
+
     if (projectFilterId === null && authenticatedDid) {
       const authCache = new Map<string, boolean>();
       let scanCursor = cursorFilter;
@@ -1097,28 +1807,8 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
         }
         const rawHasMore = rows.length > limit;
         for (const row of rows) {
-          if (row.visibility === "private") {
-            let allowed = authCache.get(row.project_slug);
-            if (allowed === undefined) {
-              const parsedRepo = parseSlugToRepo(row.project_slug);
-              const cachedRepo = declaredRepos.get(row.project_slug);
-              const collaborators = deps.getRepo
-                ? ((await deps.getRepo(parsedRepo.did, parsedRepo.name))?.collaborators ??
-                  cachedRepo?.collaborators)
-                : cachedRepo?.collaborators;
-              allowed = isCallerAuthorizedForRepo({
-                callerDid: authenticatedDid,
-                repoDid: parsedRepo.did,
-                collaborators,
-                adminDids: deps.adminDids,
-                admission: deps.config.spindle.admission,
-                allowedDids: deps.config.spindle.allowedDids,
-              });
-              authCache.set(row.project_slug, allowed);
-            }
-            if (!allowed) {
-              continue;
-            }
+          if (!(await checkRowVisibility(row, authenticatedDid, authCache))) {
+            continue;
           }
           visibleRows.push(row);
           if (visibleRows.length > limit) {
@@ -1140,27 +1830,58 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
         hasMore = true;
         nextCursor = encodePipelineCursor(scanCursor.createdAt, scanCursor.id);
       }
+      const groupedCounts = await deps.db.all<{
+        project_slug: string;
+        repo_did: string | null;
+        forge: Project["forge"];
+        visibility: Project["visibility"];
+        cnt: number;
+      }>(
+        `SELECT p.slug AS project_slug, p.repo_did AS repo_did, p.forge AS forge, p.visibility AS visibility, COUNT(*) AS cnt
+         FROM evaluations e
+         JOIN projects p ON p.id = e.project_id
+         ${baseWhereClause}
+         GROUP BY e.project_id`,
+        baseParams,
+      );
+      const allowedGroups = await Promise.all(
+        groupedCounts.map((group) => checkRowVisibility(group, authenticatedDid, authCache)),
+      );
+      for (let i = 0; i < groupedCounts.length; i += 1) {
+        if (allowedGroups[i]) {
+          total += Number(groupedCounts[i]!.cnt);
+        }
+      }
     } else {
-      const rows = await fetchPage(cursorFilter);
+      const [rows, countRow] = await Promise.all([
+        fetchPage(cursorFilter),
+        deps.db.first<{ total: number }>(
+          `SELECT COUNT(*) AS total
+           FROM evaluations e
+           JOIN projects p ON p.id = e.project_id
+           ${baseWhereClause}`,
+          baseParams,
+        ),
+      ]);
       visibleRows.push(...rows);
       hasMore = visibleRows.length > limit;
+      total = Number(countRow?.total ?? 0);
     }
 
     const pageRows = visibleRows.length > limit ? visibleRows.slice(0, limit) : visibleRows;
-    const bindingsByEval = await listEvalBindingsBatch(
-      deps.db,
-      pageRows.map((row) => row.id),
+    const evalIds = pageRows.map((row) => row.id);
+    const [bindingsByEval, workflowsByEval] = await Promise.all([
+      listEvalBindingsBatch(deps.db, evalIds),
+      listWorkflowViewsBatch(deps.db, evalIds),
+    ]);
+    const pipelines = pageRows.map((row) =>
+      mapEvaluationToPipelineView({
+        evaluation: mapEvaluationRow(row),
+        project: { slug: row.project_slug, repoDid: row.repo_did },
+        bindings: bindingsByEval.get(row.id) ?? [],
+        preCollapsedWorkflows: workflowsByEval.get(row.id) ?? [],
+      }),
     );
-    const pipelines = pageRows.map((row) => {
-      const evaluation = mapEvaluationRow(row);
-      const knot = extractKnotFromRepoUrl(row.repo_url) ?? undefined;
-      return mapEvaluationToPipelineSummary({
-        evaluation,
-        projectSlug: row.project_slug,
-        bindings: bindingsByEval.get(evaluation.id) ?? [],
-        knot,
-      });
-    });
     const lastRow = pageRows[pageRows.length - 1];
     const finalCursor =
       nextCursor ??
@@ -1168,6 +1889,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
 
     return c.json({
       pipelines,
+      total,
       ...(finalCursor !== undefined ? { cursor: finalCursor } : {}),
     });
   });
@@ -1180,9 +1902,20 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
         400,
       );
     }
+    const repoParam = c.req.query("repo");
+    let parsedRepo: ParsedRepoIdentifier | null = null;
+    if (repoParam !== undefined) {
+      parsedRepo = parseRepoIdentifier(repoParam);
+      if (!parsedRepo) {
+        return c.json({ error: "InvalidRequest", message: "Invalid 'repo' parameter" }, 400);
+      }
+    }
     const found = await findEvaluationWithProject(deps.db, pipelineId);
     if (!found) {
       return c.json({ error: "NotFound", message: `Pipeline not found: ${pipelineId}` }, 404);
+    }
+    if (parsedRepo && !repoMatchesProject(parsedRepo, found.project)) {
+      return c.json({ error: "NotFound", message: `Pipeline not found in repo ${repoParam}` }, 404);
     }
     const access = await authorizePrivateProjectRead({
       project: found.project,
@@ -1196,21 +1929,14 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       listEvalBindings(deps.db, found.evaluation.id),
       listBuildsForEvaluation(deps.db, found.evaluation.id),
     ]);
-    const knot = extractKnotFromRepoUrl(found.project.repoUrl) ?? undefined;
-    const mappedJobs = mapBuildsToSpindleJobs({
-      evaluationId: found.evaluation.id,
-      builds,
-      publicBaseUrl: deps.config.publicBaseUrl,
-    });
-    return c.json({
-      pipeline: mapEvaluationToPipelineSummary({
+    return c.json(
+      mapEvaluationToPipelineView({
         evaluation: found.evaluation,
-        projectSlug: found.project.slug,
+        project: found.project,
         bindings,
-        knot,
+        builds,
       }),
-      ...mappedJobs,
-    });
+    );
   });
 
   app.post("/xrpc/org.tangled.ci.retryPipeline", async (c) => {
@@ -1218,23 +1944,33 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     if (!auth.ok) {
       return c.json({ error: auth.error, message: auth.message }, auth.status);
     }
-    const body = await parseJsonBody(c.req.raw, spindleRetryPipelineSchema);
+    const body = await parseJsonBody(c.req.raw, spindleRetryPipelineSchema, {
+      tangledKeys: ["repo", "pipeline", "workflows"],
+      legacyKeys: ["pipelineId", "jobId"],
+    });
     if (!body.ok) {
       return c.json({ error: body.error, message: body.message }, body.status);
     }
-    const found = await findEvaluationWithProject(deps.db, body.data.pipelineId);
-    if (!found) {
-      return c.json(
-        { error: "NotFound", message: `Pipeline not found: ${body.data.pipelineId}` },
-        404,
-      );
+    const payload = body.data;
+    const pipelineId = "pipeline" in payload ? payload.pipeline : payload.pipelineId;
+    const parsedRepo = "pipeline" in payload ? parseRepoIdentifier(payload.repo) : null;
+    if ("pipeline" in payload && !parsedRepo) {
+      return c.json({ error: "InvalidRequest", message: "Invalid 'repo' identifier" }, 400);
     }
-    const parsedRepo = parseSlugToRepo(found.project.slug);
-    const repo = await resolveRepoRegistration(parsedRepo.did, parsedRepo.name);
+    const found = await findEvaluationWithProject(deps.db, pipelineId);
+    if (!found) {
+      return c.json({ error: "NotFound", message: `Pipeline not found: ${pipelineId}` }, 404);
+    }
+    if (parsedRepo && !repoMatchesProject(parsedRepo, found.project)) {
+      return c.json({ error: "NotFound", message: `Pipeline not found in repo` }, 404);
+    }
+    const repo = await resolveRepoForProject(found.project);
     const allowed = isCallerAuthorizedForRepo({
       callerDid: auth.did,
-      repoDid: parsedRepo.did,
-      collaborators: repo?.collaborators,
+      repoDid: repo.repoDid,
+      ownerDid: repo.ownerDid,
+      repoAdmitted: repo.repoAdmitted,
+      collaborators: repo.collaborators,
       adminDids: deps.adminDids,
       admission: deps.config.spindle.admission,
       allowedDids: deps.config.spindle.allowedDids,
@@ -1245,11 +1981,33 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
         403,
       );
     }
+    const jobId = "pipeline" in payload ? undefined : payload.jobId;
+    const workflows = "pipeline" in payload ? payload.workflows : undefined;
+    if (workflows && workflows.length > 0) {
+      const buildRows = await deps.db.all<WorkflowBuildRow>(
+        `SELECT id, evaluation_id, attr_path, system, status, created_at, finished_at
+         FROM builds
+         WHERE evaluation_id = ?
+         ORDER BY attr_path ASC, system ASC, id ASC`,
+        [found.evaluation.id],
+      );
+      const matched = filterWorkflowBuilds(
+        assignWorkflowsAndSteps(buildRows.map(mapWorkflowBuildRow)),
+        workflows,
+      );
+      if (matched.length === 0) {
+        return c.json(
+          { error: "NotFound", message: "No matching workflows found in pipeline" },
+          404,
+        );
+      }
+    }
     const retried = deps.onRetry
       ? await deps.onRetry({
           originalEvaluation: found.evaluation,
           project: found.project,
-          jobId: body.data.jobId,
+          jobId,
+          workflows,
           callerDid: auth.did,
         })
       : await findOrCreateEvaluation(deps.db, {
@@ -1264,20 +2022,13 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     await addEvalBinding(deps.db, {
       evaluationId: retried.evaluation.id,
       platform: "tangled",
-      repoDid: parsedRepo.did,
-      repoName: parsedRepo.name,
+      repoDid: repo.repoDid,
+      repoName: repo.name,
       pipelineId: retried.evaluation.id,
       externalRef: `retry:${found.evaluation.id}`,
     });
-    const bindings = await listEvalBindings(deps.db, retried.evaluation.id);
-    const knot = extractKnotFromRepoUrl(found.project.repoUrl) ?? undefined;
     return c.json({
-      pipeline: mapEvaluationToPipelineSummary({
-        evaluation: retried.evaluation,
-        projectSlug: found.project.slug,
-        bindings,
-        knot,
-      }),
+      pipeline: retried.evaluation.id,
       created: retried.created,
     });
   });
@@ -1287,23 +2038,33 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     if (!auth.ok) {
       return c.json({ error: auth.error, message: auth.message }, auth.status);
     }
-    const body = await parseJsonBody(c.req.raw, spindleCancelPipelineSchema);
+    const body = await parseJsonBody(c.req.raw, spindleCancelPipelineSchema, {
+      tangledKeys: ["repo", "pipeline"],
+      legacyKeys: ["pipelineId"],
+    });
     if (!body.ok) {
       return c.json({ error: body.error, message: body.message }, body.status);
     }
-    const found = await findEvaluationWithProject(deps.db, body.data.pipelineId);
-    if (!found) {
-      return c.json(
-        { error: "NotFound", message: `Pipeline not found: ${body.data.pipelineId}` },
-        404,
-      );
+    const payload = body.data;
+    const pipelineId = "pipeline" in payload ? payload.pipeline : payload.pipelineId;
+    const parsedRepo = "pipeline" in payload ? parseRepoIdentifier(payload.repo) : null;
+    if ("pipeline" in payload && !parsedRepo) {
+      return c.json({ error: "InvalidRequest", message: "Invalid 'repo' identifier" }, 400);
     }
-    const parsedRepo = parseSlugToRepo(found.project.slug);
-    const repo = await resolveRepoRegistration(parsedRepo.did, parsedRepo.name);
+    const found = await findEvaluationWithProject(deps.db, pipelineId);
+    if (!found) {
+      return c.json({ error: "NotFound", message: `Pipeline not found: ${pipelineId}` }, 404);
+    }
+    if (parsedRepo && !repoMatchesProject(parsedRepo, found.project)) {
+      return c.json({ error: "NotFound", message: `Pipeline not found in repo` }, 404);
+    }
+    const repo = await resolveRepoForProject(found.project);
     const allowed = isCallerAuthorizedForRepo({
       callerDid: auth.did,
-      repoDid: parsedRepo.did,
-      collaborators: repo?.collaborators,
+      repoDid: repo.repoDid,
+      ownerDid: repo.ownerDid,
+      repoAdmitted: repo.repoAdmitted,
+      collaborators: repo.collaborators,
       adminDids: deps.adminDids,
       admission: deps.config.spindle.admission,
       allowedDids: deps.config.spindle.allowedDids,
@@ -1348,21 +2109,33 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     if (!auth.ok) {
       return c.json({ error: auth.error, message: auth.message }, auth.status);
     }
-    const body = await parseJsonBody(c.req.raw, spindleApprovePipelineSchema);
+    const body = await parseJsonBody(c.req.raw, spindleApprovePipelineSchema, {
+      tangledKeys: ["repo", "pipeline"],
+      legacyKeys: ["pipelineId"],
+    });
     if (!body.ok) {
       return c.json({ error: body.error, message: body.message }, body.status);
     }
-    const found = await findEvaluationWithProject(deps.db, body.data.pipelineId);
-    if (!found) {
-      return c.json(
-        { error: "NotFound", message: `Pipeline not found: ${body.data.pipelineId}` },
-        404,
-      );
+    const payload = body.data;
+    const pipelineId = "pipeline" in payload ? payload.pipeline : payload.pipelineId;
+    const approved = "pipeline" in payload ? (payload.approved ?? true) : payload.approved;
+    const parsedRepo = "pipeline" in payload ? parseRepoIdentifier(payload.repo) : null;
+    if ("pipeline" in payload && !parsedRepo) {
+      return c.json({ error: "InvalidRequest", message: "Invalid 'repo' identifier" }, 400);
     }
-    const parsedRepo = parseSlugToRepo(found.project.slug);
+    const found = await findEvaluationWithProject(deps.db, pipelineId);
+    if (!found) {
+      return c.json({ error: "NotFound", message: `Pipeline not found: ${pipelineId}` }, 404);
+    }
+    if (parsedRepo && !repoMatchesProject(parsedRepo, found.project)) {
+      return c.json({ error: "NotFound", message: `Pipeline not found in repo` }, 404);
+    }
+    const repo = await resolveRepoForProject(found.project);
     const allowed = isCallerAuthorizedForRepo({
       callerDid: auth.did,
-      repoDid: parsedRepo.did,
+      repoDid: repo.repoDid,
+      ownerDid: repo.ownerDid,
+      repoAdmitted: repo.repoAdmitted,
       adminDids: deps.adminDids,
       admission: deps.config.spindle.admission,
       allowedDids: deps.config.spindle.allowedDids,
@@ -1374,7 +2147,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
         403,
       );
     }
-    if (!body.data.approved) {
+    if (!approved) {
       const { cancelledBuildIds, activeAttempts } = await loadActiveCancellationTargets(
         deps.db,
         found.evaluation.id,
@@ -1397,15 +2170,208 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     await deps.onApprove?.({
       evaluation: found.evaluation,
       project: found.project,
-      approved: body.data.approved,
+      approved,
       comment: body.data.comment,
       callerDid: auth.did,
     });
     return c.json({
       ok: true,
       pipelineId: found.evaluation.id,
-      approved: body.data.approved,
+      approved,
     });
+  });
+
+  const authorizeSecretAccess = async (params: {
+    callerDid: string;
+    repoParam: string;
+  }): Promise<
+    | { ok: true; repo: ResolvedRepo }
+    | { ok: false; status: 400 | 403 | 404; error: string; message: string }
+  > => {
+    if (!parseRepoIdentifier(params.repoParam)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "InvalidRequest",
+        message: "Invalid 'repo' identifier",
+      };
+    }
+    const repo = await resolveRepoByParam(params.repoParam);
+    if (!repo) {
+      return {
+        ok: false,
+        status: 404,
+        error: "RepoNotFound",
+        message: "Repository is not indexed on this spindle",
+      };
+    }
+    const allowed = isCallerAuthorizedForRepo({
+      callerDid: params.callerDid,
+      repoDid: repo.repoDid,
+      ownerDid: repo.ownerDid,
+      repoAdmitted: repo.repoAdmitted,
+      adminDids: deps.adminDids,
+      admission: deps.config.spindle.admission,
+      allowedDids: deps.config.spindle.allowedDids,
+      ownerOnly: true,
+    });
+    if (!allowed) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Forbidden",
+        message: "Caller is not authorized to manage secrets for this repository",
+      };
+    }
+    return { ok: true, repo };
+  };
+
+  app.get("/xrpc/org.tangled.secret.listSecrets", async (c) => {
+    const masterSecret = resolveSpindleSecretMaster(deps.config);
+    if (!masterSecret) {
+      return c.json(
+        {
+          error: "SecretsNotConfigured",
+          message: "Spindle secret encryption key is not configured",
+        },
+        503,
+      );
+    }
+    const auth = await authenticate(
+      c.req.header("authorization"),
+      "org.tangled.secret.listSecrets",
+    );
+    if (!auth.ok) {
+      return c.json({ error: auth.error, message: auth.message }, auth.status);
+    }
+    const repoParam = c.req.query("repo");
+    if (!repoParam) {
+      return c.json({ error: "InvalidRequest", message: "Missing 'repo' query parameter" }, 400);
+    }
+    const access = await authorizeSecretAccess({
+      callerDid: auth.did,
+      repoParam,
+    });
+    if (!access.ok) {
+      return c.json({ error: access.error, message: access.message }, access.status);
+    }
+    const rows = await deps.db.all<SecretMetadataRow>(
+      `SELECT secret_key, created_by, created_at
+       FROM spindle_secrets
+       WHERE repo_did = ?
+       ORDER BY created_at ASC, secret_key ASC`,
+      [access.repo.repoDid],
+    );
+    return c.json({
+      secrets: rows.map((row) => ({
+        repo: access.repo.repoDid,
+        key: row.secret_key,
+        createdBy: row.created_by,
+        createdAt: new Date(row.created_at).toISOString(),
+      })),
+    });
+  });
+
+  app.post("/xrpc/org.tangled.secret.addSecret", async (c) => {
+    const masterSecret = resolveSpindleSecretMaster(deps.config);
+    if (!masterSecret) {
+      return c.json(
+        {
+          error: "SecretsNotConfigured",
+          message: "Spindle secret encryption key is not configured",
+        },
+        503,
+      );
+    }
+    const auth = await authenticate(c.req.header("authorization"), "org.tangled.secret.addSecret");
+    if (!auth.ok) {
+      return c.json({ error: auth.error, message: auth.message }, auth.status);
+    }
+    const body = await parseJsonBody(c.req.raw, spindleAddSecretSchema);
+    if (!body.ok) {
+      return c.json({ error: body.error, message: body.message }, body.status);
+    }
+    const access = await authorizeSecretAccess({
+      callerDid: auth.did,
+      repoParam: body.data.repo,
+    });
+    if (!access.ok) {
+      return c.json({ error: access.error, message: access.message }, access.status);
+    }
+    const sealed = await encryptSpindleSecret({
+      masterSecret,
+      repoDid: access.repo.repoDid,
+      secretKey: body.data.key,
+      plaintext: body.data.value,
+    });
+    const now = Date.now();
+    const updated = await deps.db.run(
+      `UPDATE spindle_secrets
+       SET ciphertext = ?, iv = ?, created_by = ?, created_at = ?
+       WHERE repo_did = ? AND secret_key = ?`,
+      [sealed.ciphertext, sealed.iv, auth.did, now, access.repo.repoDid, body.data.key],
+    );
+    if (updated.changes === 0) {
+      // Enforce the per-repo cap atomically in SQL so concurrent writes cannot exceed maxSecretsPerRepo
+      const inserted = await deps.db.run(
+        `INSERT OR IGNORE INTO spindle_secrets (repo_did, secret_key, ciphertext, iv, created_by, created_at)
+         SELECT ?, ?, ?, ?, ?, ?
+         WHERE (SELECT COUNT(*) FROM spindle_secrets WHERE repo_did = ?) < ?`,
+        [
+          access.repo.repoDid,
+          body.data.key,
+          sealed.ciphertext,
+          sealed.iv,
+          auth.did,
+          now,
+          access.repo.repoDid,
+          maxSecretsPerRepo,
+        ],
+      );
+      if (inserted.changes === 0) {
+        return c.json(
+          {
+            error: "LimitExceeded",
+            message: `Repository secret limit reached (${maxSecretsPerRepo})`,
+          },
+          400,
+        );
+      }
+    }
+    return c.json({ ok: true, key: body.data.key });
+  });
+
+  app.post("/xrpc/org.tangled.secret.removeSecret", async (c) => {
+    const masterSecret = resolveSpindleSecretMaster(deps.config);
+    if (!masterSecret) {
+      return c.json(
+        {
+          error: "SecretsNotConfigured",
+          message: "Spindle secret encryption key is not configured",
+        },
+        503,
+      );
+    }
+    const auth = await authenticate(
+      c.req.header("authorization"),
+      "org.tangled.secret.removeSecret",
+    );
+    if (!auth.ok) {
+      return c.json({ error: auth.error, message: auth.message }, auth.status);
+    }
+    const body = await parseJsonBody(c.req.raw, spindleRemoveSecretSchema);
+    if (!body.ok) {
+      return c.json({ error: body.error, message: body.message }, body.status);
+    }
+    const access = await authorizeSecretAccess({
+      callerDid: auth.did,
+      repoParam: body.data.repo,
+    });
+    if (!access.ok) {
+      return c.json({ error: access.error, message: access.message }, access.status);
+    }
+    const deleted = await deleteSpindleSecret(deps.db, access.repo.repoDid, body.data.key);
+    return c.json({ ok: true, deleted });
   });
 
   app.get("/xrpc/org.tangled.ci.subscribePipelineLogs", async (c) => {
@@ -1417,7 +2383,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
         400,
       );
     }
-    const parsedRepo = parseRepoParam(repoParam);
+    const parsedRepo = parseRepoIdentifier(repoParam);
     if (!parsedRepo) {
       return c.json({ error: "InvalidRequest", message: "Invalid 'repo' parameter" }, 400);
     }
@@ -1435,17 +2401,33 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
     if (!found) {
       return c.json({ error: "NotFound", message: `Pipeline not found: ${pipelineId}` }, 404);
     }
-    const expectedSlug = buildTangledProjectSlug(parsedRepo.did, parsedRepo.name);
-    if (found.project.slug !== expectedSlug) {
+    if (!repoMatchesProject(parsedRepo, found.project)) {
       return c.json({ error: "NotFound", message: `Pipeline not found in repo ${repoParam}` }, 404);
     }
+
+    const authorizationHeader = c.req.header("authorization");
+    const subprotocolAuth = authorizationHeader
+      ? null
+      : extractWebSocketSubprotocolAuth(c.req.header("sec-websocket-protocol"));
     const access = await authorizePrivateProjectRead({
       project: found.project,
-      authorizationHeader: c.req.header("authorization"),
+      authorizationHeader,
+      subprotocolToken: subprotocolAuth?.token,
       lxm: "org.tangled.ci.subscribePipelineLogs",
     });
     if (!access.ok) {
       return c.json({ error: access.error, message: access.message }, access.status);
+    }
+    // Verify subprotocol JWT on public repos too before echoing tangled.token
+    if (found.project.visibility === "public" && subprotocolAuth) {
+      const auth = await authenticate(
+        undefined,
+        "org.tangled.ci.subscribePipelineLogs",
+        subprotocolAuth.token,
+      );
+      if (!auth.ok) {
+        return c.json({ error: auth.error, message: auth.message }, auth.status);
+      }
     }
 
     const upgrade = c.req.header("upgrade");
@@ -1471,71 +2453,191 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
         400,
       );
     }
-    const countRow = await deps.db.first<{ total: number }>(
-      "SELECT COUNT(*) AS total FROM builds WHERE evaluation_id = ?",
+    const buildRows = await deps.db.all<WorkflowBuildRow>(
+      `SELECT id, evaluation_id, attr_path, system, status, created_at, finished_at
+       FROM builds
+       WHERE evaluation_id = ?
+       ORDER BY attr_path ASC, system ASC, id ASC`,
       [found.evaluation.id],
     );
-    const totalBuildCount = Number(countRow?.total ?? 0);
-
-    let rows: LogChunkJoinRow[];
-    if (workflowFilters.length === 0) {
-      rows = await deps.db.all<LogChunkJoinRow>(
-        `SELECT l.* FROM log_chunks l
-         JOIN builds b ON b.id = l.build_id
-         WHERE b.evaluation_id = ? AND l.id > ?
-         ORDER BY l.id ASC LIMIT ?`,
-        [found.evaluation.id, afterId, maxTotalBackfillChunks],
-      );
-    } else {
-      // Single globally limited join keeps D1 reads and bound params bounded regardless of build count
-      const placeholders = workflowFilters.map(() => "?").join(", ");
-      rows = await deps.db.all<LogChunkJoinRow>(
-        `SELECT l.* FROM log_chunks l
-         JOIN builds b ON b.id = l.build_id
-         WHERE b.evaluation_id = ?
-           AND l.id > ?
-           AND (
-             b.attr_path IN (${placeholders})
-             OR b.system IN (${placeholders})
-             OR b.id IN (${placeholders})
-           )
-         ORDER BY l.id ASC LIMIT ?`,
-        [
-          found.evaluation.id,
-          afterId,
-          ...workflowFilters,
-          ...workflowFilters,
-          ...workflowFilters,
-          maxTotalBackfillChunks,
-        ],
-      );
-    }
+    const workflowBuilds = buildRows.map(mapWorkflowBuildRow);
+    const plan = assignWorkflowsAndSteps(workflowBuilds);
+    const matchedAssignments = filterWorkflowBuilds(plan, workflowFilters);
 
     const chunks: LogChunkRecord[] = [];
     let backfillBytes = 0;
-    for (const row of rows) {
-      const record = mapChunkRow(row);
-      if (chunks.length > 0 && backfillBytes + record.byteLength > maxTotalBackfillBytes) {
-        break;
+    let pageAfterId = afterId;
+    const shouldQueryChunks = workflowFilters.length === 0 || matchedAssignments.length > 0;
+
+    // Fetch log chunks in bounded pages so the 2 MiB budget stops D1 reads before materializing 500 large blobs
+    if (shouldQueryChunks) {
+      while (chunks.length < maxTotalBackfillChunks && backfillBytes < maxTotalBackfillBytes) {
+        const remaining = Math.min(logChunkPageSize, maxTotalBackfillChunks - chunks.length);
+        let rows: LogChunkJoinRow[];
+        if (workflowFilters.length === 0) {
+          rows = await deps.db.all<LogChunkJoinRow>(
+            `SELECT l.* FROM log_chunks l
+             JOIN builds b ON b.id = l.build_id
+             WHERE b.evaluation_id = ? AND l.id > ?
+             ORDER BY l.id ASC LIMIT ?`,
+            [found.evaluation.id, pageAfterId, remaining],
+          );
+        } else if (matchedAssignments.length <= maxInClauseParams) {
+          const matchedIds = matchedAssignments.map((entry) => entry.build.id);
+          const placeholders = matchedIds.map(() => "?").join(", ");
+          rows = await deps.db.all<LogChunkJoinRow>(
+            `SELECT l.* FROM log_chunks l
+             WHERE l.build_id IN (${placeholders}) AND l.id > ?
+             ORDER BY l.id ASC LIMIT ?`,
+            [...matchedIds, pageAfterId, remaining],
+          );
+        } else {
+          const placeholders = workflowFilters.map(() => "?").join(", ");
+          rows = await deps.db.all<LogChunkJoinRow>(
+            `SELECT l.* FROM log_chunks l
+             JOIN builds b ON b.id = l.build_id
+             WHERE b.evaluation_id = ?
+               AND l.id > ?
+               AND (
+                 b.attr_path IN (${placeholders})
+                 OR b.system IN (${placeholders})
+                 OR b.id IN (${placeholders})
+               )
+             ORDER BY l.id ASC LIMIT ?`,
+            [
+              found.evaluation.id,
+              pageAfterId,
+              ...workflowFilters,
+              ...workflowFilters,
+              ...workflowFilters,
+              remaining,
+            ],
+          );
+        }
+        if (rows.length === 0) {
+          break;
+        }
+        let hitBudget = false;
+        for (const row of rows) {
+          const record = mapChunkRow(row);
+          if (chunks.length > 0 && backfillBytes + record.byteLength > maxTotalBackfillBytes) {
+            hitBudget = true;
+            break;
+          }
+          chunks.push(record);
+          backfillBytes += record.byteLength;
+          pageAfterId = record.id;
+        }
+        if (hitBudget || rows.length < remaining) {
+          break;
+        }
       }
-      chunks.push(record);
-      backfillBytes += record.byteLength;
     }
 
     const isTerminal = isTerminalEvaluationStatus(found.evaluation.status);
-    const backfillFrames = buildLogBackfillFrames({
+    const backfillBinaryFrames = buildLogBackfillCborFrames({
       evaluationId: found.evaluation.id,
-      totalBuildCount,
+      evaluationStatus: found.evaluation.status,
+      evalError: found.evaluation.evalError,
+      startedAt: found.evaluation.startedAt,
+      finishedAt: found.evaluation.finishedAt,
+      plan,
+      totalBuildCount: workflowBuilds.length,
+      matchedAssignments,
       chunks,
       publicBaseUrl: deps.config.publicBaseUrl,
       isTerminal,
     });
 
+    const readMissedChunks = async (cursorAfter: number): Promise<Uint8Array<ArrayBuffer>[]> => {
+      if (!shouldQueryChunks) {
+        return [];
+      }
+      const missed: LogChunkRecord[] = [];
+      let missedBytes = 0;
+      let cursor = cursorAfter;
+      while (missed.length < logChunkPageSize && missedBytes < maxTotalBackfillBytes) {
+        const remaining = logChunkPageSize - missed.length;
+        const rows =
+          workflowFilters.length === 0
+            ? await deps.db.all<LogChunkJoinRow>(
+                `SELECT l.* FROM log_chunks l
+                 JOIN builds b ON b.id = l.build_id
+                 WHERE b.evaluation_id = ? AND l.id > ?
+                 ORDER BY l.id ASC LIMIT ?`,
+                [found.evaluation.id, cursor, remaining],
+              )
+            : matchedAssignments.length <= maxInClauseParams
+              ? await deps.db.all<LogChunkJoinRow>(
+                  `SELECT l.* FROM log_chunks l
+                   WHERE l.build_id IN (${matchedAssignments.map(() => "?").join(", ")}) AND l.id > ?
+                   ORDER BY l.id ASC LIMIT ?`,
+                  [...matchedAssignments.map((entry) => entry.build.id), cursor, remaining],
+                )
+              : await deps.db.all<LogChunkJoinRow>(
+                  `SELECT l.* FROM log_chunks l
+                   JOIN builds b ON b.id = l.build_id
+                   WHERE b.evaluation_id = ?
+                     AND l.id > ?
+                     AND (
+                       b.attr_path IN (${workflowFilters.map(() => "?").join(", ")})
+                       OR b.system IN (${workflowFilters.map(() => "?").join(", ")})
+                       OR b.id IN (${workflowFilters.map(() => "?").join(", ")})
+                     )
+                   ORDER BY l.id ASC LIMIT ?`,
+                  [
+                    found.evaluation.id,
+                    cursor,
+                    ...workflowFilters,
+                    ...workflowFilters,
+                    ...workflowFilters,
+                    remaining,
+                  ],
+                );
+        if (rows.length === 0) {
+          break;
+        }
+        let hitBudget = false;
+        for (const row of rows) {
+          const record = mapChunkRow(row);
+          if (missed.length > 0 && missedBytes + record.byteLength > maxTotalBackfillBytes) {
+            hitBudget = true;
+            break;
+          }
+          missed.push(record);
+          missedBytes += record.byteLength;
+          cursor = record.id;
+        }
+        if (hitBudget || rows.length < remaining) {
+          break;
+        }
+      }
+      if (missed.length === 0) {
+        return [];
+      }
+      return missed.map((chunk) => {
+        const assignment = plan.stepByBuildId.get(chunk.buildId);
+        return encodeAtprotoEventFrame(
+          { op: 1, t: "#data" },
+          {
+            workflow: assignment?.workflowId ?? spindleVirtualWorkflowName,
+            step: assignment?.step ?? 0,
+            content: decodeUtf8(chunk.payload),
+            time: new Date(chunk.createdAt).toISOString(),
+          },
+        );
+      });
+    };
+
     return deps.logStreamUpgrade({
       request: c.req.raw,
       channelKey: buildPipelineChannelKey(found.evaluation.id),
       evaluationId: found.evaluation.id,
-      backfillFrames,
+      backfillFrames: [],
+      backfillBinaryFrames,
+      lastBackfillCursor: pageAfterId,
+      readMissedChunks,
+      responseProtocol: subprotocolAuth?.responseProtocol,
       isTerminal,
     });
   });

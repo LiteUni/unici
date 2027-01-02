@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { createApp, runMaintenance } from "../../src/server/app.ts";
+import { startNodeServer } from "../../src/entry/node.ts";
 import { createFirnCache } from "../../src/server/caches/firn.ts";
 import { loadServerConfig } from "../../src/server/config/config.ts";
+import { decodeAtprotoEventFrame } from "../../src/server/crypto/cbor.ts";
 import { signClaimToken, signGitHubWebhookPayload } from "../../src/server/crypto/hmac.ts";
 import { clearJwksCache, generateEs256KeyPair, signEs256Jwt } from "../../src/server/crypto/jwt.ts";
 import { createNodeSqliteDatabase, runMigrations } from "../../src/server/db/node-sqlite.ts";
@@ -16,7 +18,8 @@ import {
   upsertProject,
 } from "../../src/server/db/repository.ts";
 import { InMemoryLogStreamHub } from "../../src/server/do/log-stream.ts";
-import { clearDidCache } from "../../src/server/facades/spindle/auth.ts";
+import { clearDidCache, type DidVerificationKey } from "../../src/server/facades/spindle/auth.ts";
+import { clearManifestCache } from "../../src/server/facades/spindle/manifest.ts";
 import { buildPipelineChannelKey } from "../../src/server/facades/spindle/mapping.ts";
 import type { ComputeProvider } from "../../src/server/providers/provider.ts";
 import { encodeBase64Url, encodeJsonBase64Url, encodeUtf8 } from "../../src/shared/encoding.ts";
@@ -63,6 +66,7 @@ describe("end-to-end server integration", () => {
   it("connects OIDC ingest, log streams, fallback claim/complete, Hydra UI/JSON, Spindle XRPC, and webhook fallback", async () => {
     clearJwksCache();
     clearDidCache();
+    clearManifestCache();
 
     const db = createNodeSqliteDatabase(":memory:");
     try {
@@ -88,6 +92,7 @@ describe("end-to-end server integration", () => {
 
       const config = loadServerConfig({
         UNICI_PUBLIC_BASE_URL: "https://ci.example.com",
+        UNICI_ALLOWED_OWNERS: "acme",
         UNICI_CLAIM_SECRET: claimSecret,
         UNICI_GITHUB_WEBHOOK_SECRET: webhookSecret,
         UNICI_GITHUB_INSTALLATION_ID: "42",
@@ -96,7 +101,7 @@ describe("end-to-end server integration", () => {
         UNICI_SPINDLE_DID: spindleDid,
         UNICI_SPINDLE_PRIVATE_KEY_JWK: JSON.stringify(spindleKeys.privateJwk),
         UNICI_SPINDLE_ADMISSION: "allowlist",
-        UNICI_SPINDLE_ALLOWED_DIDS: ownerDid,
+        UNICI_SPINDLE_ALLOWED_DIDS: `${ownerDid},did:plc:linkedrepo1`,
       });
 
       const dispatched: Array<{ attemptId: string; buildId: string; trustTier: string }> = [];
@@ -130,16 +135,23 @@ describe("end-to-end server integration", () => {
       };
 
       const hub = new InMemoryLogStreamHub();
-      const didKeys = new Map<string, CryptoKey>([
-        [knotDid, knotKeys.publicKey],
-        [ownerDid, ownerKeys.publicKey],
+      const didKeys = new Map<string, DidVerificationKey>([
+        [knotDid, { alg: "ES256", key: knotKeys.publicKey }],
+        [ownerDid, { alg: "ES256", key: ownerKeys.publicKey }],
       ]);
+      const scheduledTasks: Promise<unknown>[] = [];
+      let catchupCalls = 0;
 
       const app = createApp({
         db,
         config,
         logStreamHub: hub,
-        onSpindleCatchupSync: async () => {},
+        onSpindleCatchupSync: async () => {
+          catchupCalls += 1;
+        },
+        scheduleBackground: (promise) => {
+          scheduledTasks.push(promise);
+        },
         providers: [provider],
         caches: [
           createFirnCache({
@@ -159,6 +171,45 @@ describe("end-to-end server integration", () => {
           const url = String(input);
           if (url.endsWith("/.well-known/jwks")) {
             return Response.json({ keys: [oidc.publicJwk] });
+          }
+          if (url === "https://api.github.com/repos/acme/private-mac") {
+            const auth = new Headers(init?.headers).get("authorization");
+            if (auth === "Bearer ghs_test_token") {
+              return Response.json({ default_branch: "master", private: true });
+            }
+            return new Response("Not Found", { status: 404 });
+          }
+          if (url === "https://plc.directory/did:plc:linkedrepo1") {
+            return Response.json({
+              id: "did:plc:linkedrepo1",
+              verificationMethod: [],
+              service: [
+                {
+                  id: "#atproto_pds",
+                  type: "AtprotoPersonalDataServer",
+                  serviceEndpoint: "https://pds.example.com",
+                },
+                {
+                  id: "#tangled_knot",
+                  type: "TangledKnot",
+                  serviceEndpoint: knotHost,
+                },
+              ],
+            });
+          }
+          if (url.includes("/xrpc/com.atproto.repo.getRecord")) {
+            return Response.json({
+              value: {
+                $type: "org.tangled.repo.manifest",
+                spindle: spindleDid,
+                visibility: "public",
+                declaration: { owner: ownerDid, name: "widgets" },
+                source: {
+                  $type: "org.tangled.repo.defs#sourceExternal",
+                  uri: "https://github.com/acme/widgets",
+                },
+              },
+            });
           }
           if (url.includes("/check-runs")) {
             checkRunCalls.push({
@@ -388,19 +439,116 @@ systems = ["aarch64-darwin"]
       expect(hub.subscriberCount(buildPipelineChannelKey(evalId))).toBe(0);
       expect(closeCalled).toBe(true);
 
-      // Hydra HTML carries strict CSP and JSON returns structured eval data
+      // Hydra HTML carries CSP permitting same-origin GET filter forms and JSON returns structured eval data
       const hydraHtmlResp = await app.request("/", { headers: { accept: "text/html" } });
       expect(hydraHtmlResp.status).toBe(200);
       expect(hydraHtmlResp.headers.get("content-security-policy")).toContain("style-src 'self'");
+      expect(hydraHtmlResp.headers.get("content-security-policy")).toContain("form-action 'self'");
       expect(hydraHtmlResp.headers.get("vary")).toContain("Accept");
 
       const hydraJsonResp = await app.request(`/eval/${encodeURIComponent(evalId)}`, {
         headers: { accept: "application/json" },
       });
       expect(hydraJsonResp.status).toBe(200);
-      expect(((await hydraJsonResp.json()) as { evaluationId: string }).evaluationId).toBe(evalId);
+      const hydraEvalJson = (await hydraJsonResp.json()) as {
+        evaluationId: string;
+        id: number;
+      };
+      expect(hydraEvalJson.evaluationId).toBe(evalId);
 
-      // Tangled Spindle declare -> notifyEvent dual-push dedup -> queryPipelines -> getPipeline -> approve -> cancel
+      // Hydra numeric eval ID, matrix view, raw log download, and SVG shield
+      const numericEvalResp = await app.request(`/eval/${hydraEvalJson.id}`, {
+        headers: { accept: "application/json" },
+      });
+      expect(numericEvalResp.status).toBe(200);
+      expect(((await numericEvalResp.json()) as { evaluationId: string }).evaluationId).toBe(
+        evalId,
+      );
+      const matrixHtmlResp = await app.request("/jobset/acme%2Fwidgets/main?tab=jobs", {
+        headers: { accept: "text/html" },
+      });
+      expect(matrixHtmlResp.status).toBe(200);
+      expect(await matrixHtmlResp.text()).toContain("packages.x86_64-linux.app");
+
+      const rawLogResp = await app.request(`/build/${encodeURIComponent(buildId)}/log/raw`);
+      expect(rawLogResp.status).toBe(200);
+      expect(rawLogResp.headers.get("content-type")).toContain("text/plain");
+      expect(await rawLogResp.text()).toContain("building app");
+
+      const shieldResp = await app.request("/jobset/acme%2Fwidgets/main/shield");
+      expect(shieldResp.status).toBe(200);
+      expect(shieldResp.headers.get("content-type")).toContain("image/svg+xml");
+
+      // Private repo default_branch confirmation uses githubAppTokens/githubInstallationId wired in createApp
+      const privateToken = await oidc.sign({
+        repository: "acme/private-mac",
+        repository_id: "654321",
+        repository_visibility: "private",
+        run_id: "8001",
+        run_attempt: "1",
+        sha: "commit-priv-1",
+        event_name: "push",
+        ref: "refs/heads/master",
+      });
+      const privatePlanResp = await app.request("/api/v1/ingest/plan", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${privateToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          projectSlug: "acme/private-mac",
+          jobsetName: "master",
+          commitSha: "commit-priv-1",
+          gitRef: "refs/heads/master",
+          trustTier: "trusted_only",
+          builds: [
+            {
+              attrPath: "ci",
+              system: "aarch64-darwin",
+              drvPath: "fallback:gha:8001:10",
+              nixName: "ci",
+              outputs: [],
+            },
+          ],
+        }),
+      });
+      expect(privatePlanResp.status).toBe(201);
+      const privatePlanData = (await privatePlanResp.json()) as {
+        evaluation: { trustTier: string };
+        builds: Array<{ id: string }>;
+      };
+      expect(privatePlanData.evaluation.trustTier).toBe("trusted_only");
+      const privProject = await db.first<{
+        default_branch: string;
+        default_branch_confirmed: number;
+      }>(
+        "SELECT default_branch, default_branch_confirmed FROM projects WHERE slug = 'acme/private-mac'",
+      );
+      expect(privProject).toEqual({ default_branch: "master", default_branch_confirmed: 1 });
+
+      // Tangled CORS preflight and bare repoDid manifest auto-linking
+      const corsResp = await app.request("/xrpc/org.tangled.ci.queryPipelines", {
+        method: "OPTIONS",
+      });
+      expect(corsResp.status).toBe(204);
+      expect(corsResp.headers.get("access-control-allow-origin")).toBe("*");
+
+      const linkedQueryResp = await app.request(
+        `/xrpc/org.tangled.ci.queryPipelines?repo=${encodeURIComponent("did:plc:linkedrepo1")}`,
+      );
+      expect(linkedQueryResp.status).toBe(200);
+      const linkedPipelines = (await linkedQueryResp.json()) as {
+        pipelines: Array<{ id: string; repo: string; workflows: Array<{ id: string }> }>;
+        total: number;
+      };
+      expect(linkedPipelines.total).toBeGreaterThanOrEqual(1);
+      expect(linkedPipelines.pipelines[0]?.repo).toBe("did:plc:linkedrepo1");
+      expect(catchupCalls).toBe(1);
+      expect(scheduledTasks).toHaveLength(1);
+      await Promise.all(scheduledTasks);
+
+      // Tangled Spindle declare -> notifyEvent dual-push dedup -> queryPipelines -> getPipeline -> retry -> approve -> cancel
       const authHeader = async (privateKey: CryptoKey, issuer: string, lxm: string) => {
         const token = await signEs256Jwt({
           privateKey,
@@ -437,15 +585,26 @@ systems = ["aarch64-darwin"]
           headers: notifyHeaders,
           body: JSON.stringify(notifyBody),
         })
-      ).json()) as { pipelineId: string; created: boolean; deduplicated: boolean };
+      ).json()) as {
+        ci: { pipelines: string[] };
+        pipelineId: string;
+        created: boolean;
+        deduplicated: boolean;
+      };
       const notify2 = (await (
         await app.request("/xrpc/org.tangled.event.notifyEvent", {
           method: "POST",
           headers: await authHeader(knotKeys.privateKey, knotDid, "org.tangled.event.notifyEvent"),
           body: JSON.stringify(notifyBody),
         })
-      ).json()) as { pipelineId: string; created: boolean; deduplicated: boolean };
+      ).json()) as {
+        ci: { pipelines: string[] };
+        pipelineId: string;
+        created: boolean;
+        deduplicated: boolean;
+      };
       expect(notify1.created).toBe(true);
+      expect(notify1.ci.pipelines).toEqual([notify1.pipelineId]);
       expect(notify2.deduplicated).toBe(true);
       expect(notify2.pipelineId).toBe(notify1.pipelineId);
 
@@ -483,16 +642,34 @@ systems = ["aarch64-darwin"]
       );
       expect(queryResp.status).toBe(200);
       expect(
-        ((await queryResp.json()) as { pipelines: Array<{ id: string }> }).pipelines[0]?.id,
-      ).toBe(notify1.pipelineId);
+        ((await queryResp.json()) as { pipelines: Array<{ id: string; repo: string }> })
+          .pipelines[0],
+      ).toMatchObject({ id: notify1.pipelineId, repo: ownerDid });
 
       const getResp = await app.request(
         `/xrpc/org.tangled.ci.getPipeline?pipeline=${encodeURIComponent(notify1.pipelineId)}`,
       );
       expect(getResp.status).toBe(200);
-      expect(((await getResp.json()) as { jobs: Array<{ id: string }> }).jobs[0]?.id).toBe(
-        prBuild!.id,
-      );
+      const getPipelineData = (await getResp.json()) as {
+        id: string;
+        repo: string;
+        workflows: Array<{ id: string; status: string }>;
+      };
+      expect(getPipelineData).toMatchObject({
+        id: notify1.pipelineId,
+        repo: ownerDid,
+        workflows: [{ id: "checks.x86_64-linux.test", status: "pending" }],
+      });
+
+      const retryResp = await app.request("/xrpc/org.tangled.ci.retryPipeline", {
+        method: "POST",
+        headers: await authHeader(ownerKeys.privateKey, ownerDid, "org.tangled.ci.retryPipeline"),
+        body: JSON.stringify({ repo: `${ownerDid}/demo`, pipeline: notify1.pipelineId }),
+      });
+      expect(retryResp.status).toBe(200);
+      const retryData = (await retryResp.json()) as { pipeline: string; created: boolean };
+      expect(typeof retryData.pipeline).toBe("string");
+      expect(retryData.created).toBe(true);
 
       const approveResp = await app.request("/xrpc/org.tangled.ci.approvePipeline", {
         method: "POST",
@@ -500,10 +677,11 @@ systems = ["aarch64-darwin"]
         body: JSON.stringify({ pipelineId: notify1.pipelineId, approved: true }),
       });
       expect(approveResp.status).toBe(200);
-      expect(dispatched[dispatched.length - 1]).toMatchObject({
-        buildId: prBuild!.id,
-        trustTier: "ephemeral_sandboxed",
-      });
+      expect(
+        dispatched.some(
+          (entry) => entry.buildId === prBuild!.id && entry.trustTier === "ephemeral_sandboxed",
+        ),
+      ).toBe(true);
       const prAttempts = await listAttemptsForBuild(db, prBuild!.id);
       expect(prAttempts).toHaveLength(1);
 
@@ -513,7 +691,7 @@ systems = ["aarch64-darwin"]
         body: JSON.stringify({ pipelineId: notify1.pipelineId, reason: "superseded" }),
       });
       expect(cancelResp.status).toBe(200);
-      expect(cancelledRuns).toEqual([prAttempts[0]!.externalRunId]);
+      expect(cancelledRuns).toContain(prAttempts[0]!.externalRunId);
 
       // GitHub workflow_job runner_not_acquired annotation triggers fallback dispatch
       const webhookPayload = JSON.stringify({
@@ -639,6 +817,129 @@ systems = ["aarch64-darwin"]
       expect((resp as unknown as { webSocket: { tag: string } }).webSocket.tag).toBe("ws-slot");
     } finally {
       db.close();
+    }
+  });
+
+  it("upgrades Node WebSocket connections with tangled.token subprotocol and binary DAG-CBOR frames", async () => {
+    clearDidCache();
+    const ownerKeys = await generateEs256KeyPair();
+    const spindleKeys = await generateEs256KeyPair();
+    const ownerDid = "did:plc:nodewsowner";
+    const spindleDid = "did:web:node.example.com";
+    const { mkdtemp, rm } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const tempDir = await mkdtemp(join(tmpdir(), "unici-node-ws-"));
+    const dbPath = join(tempDir, "test.db");
+
+    const seedDb = createNodeSqliteDatabase(dbPath);
+    let evalId = "";
+    try {
+      await runMigrations(seedDb);
+      const project = await upsertProject(seedDb, {
+        slug: `${ownerDid}/stream`,
+        displayName: "Stream",
+        forge: "tangled",
+        repoUrl: `https://knot.example.com/${ownerDid}/stream`,
+        visibility: "private",
+      });
+      const jobset = await upsertJobset(seedDb, { projectId: project.id, name: "default" });
+      const { evaluation } = await findOrCreateEvaluation(seedDb, {
+        projectId: project.id,
+        jobsetId: jobset.id,
+        commitSha: "b".repeat(40),
+      });
+      evalId = evaluation.id;
+      const [build] = await upsertBuildPlan(seedDb, {
+        evaluationId: evalId,
+        projectId: project.id,
+        jobsetId: jobset.id,
+        trustTier: "trusted_only",
+        builds: [
+          {
+            attrPath: "checks.x86_64-linux.ws",
+            system: "x86_64-linux",
+            drvPath: "/nix/store/ws.drv",
+            nixName: "ws",
+            outputs: [{ name: "out", outPath: "/nix/store/ws-out" }],
+          },
+        ],
+      });
+      await appendLogChunk(seedDb, { buildId: build!.id, payload: "backfill-line\n" });
+    } finally {
+      seedDb.close();
+    }
+
+    const handle = await startNodeServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath,
+      registerSignals: false,
+      maintenanceIntervalMs: 0,
+      env: {
+        UNICI_PUBLIC_BASE_URL: "http://127.0.0.1",
+        UNICI_SPINDLE_ENABLED: "false",
+        UNICI_SPINDLE_HOSTNAME: "node.example.com",
+        UNICI_SPINDLE_DID: spindleDid,
+        UNICI_SPINDLE_PRIVATE_KEY_JWK: JSON.stringify(spindleKeys.privateJwk),
+        UNICI_SPINDLE_ADMISSION: "allowlist",
+        UNICI_SPINDLE_ALLOWED_DIDS: ownerDid,
+      },
+      appOverrides: {
+        resolveDidKeys: async (did) => {
+          if (did === ownerDid) {
+            return [{ alg: "ES256", key: ownerKeys.publicKey }];
+          }
+          throw new Error(`Unknown DID: ${did}`);
+        },
+      },
+    });
+    try {
+      const jwt = await signEs256Jwt({
+        privateKey: ownerKeys.privateKey,
+        issuer: ownerDid,
+        audience: spindleDid,
+        lxm: "org.tangled.ci.subscribePipelineLogs",
+      });
+      const wsUrl = `ws://127.0.0.1:${handle.port}/xrpc/org.tangled.ci.subscribePipelineLogs?repo=${encodeURIComponent(`${ownerDid}/stream`)}&pipeline=${encodeURIComponent(evalId)}`;
+      const ws = new WebSocket(wsUrl, ["tangled.token", jwt]);
+      ws.binaryType = "arraybuffer";
+      const received: Array<{ header: Record<string, unknown>; body: Record<string, unknown> }> =
+        [];
+
+      await new Promise<void>((resolveDone, rejectDone) => {
+        const timer = setTimeout(() => rejectDone(new Error("WebSocket test timed out")), 5000);
+        ws.addEventListener("error", () => {
+          clearTimeout(timer);
+          rejectDone(new Error("WebSocket connection failed"));
+        });
+        ws.addEventListener("open", () => {
+          expect(ws.protocol).toBe("tangled.token");
+        });
+        ws.addEventListener("message", (event) => {
+          const decoded = decodeAtprotoEventFrame(new Uint8Array(event.data as ArrayBuffer));
+          received.push(decoded);
+          if (decoded.header.t === "#data" && decoded.body.content === "backfill-line\n") {
+            void handle.logStreamHub.broadcast(buildPipelineChannelKey(evalId), {
+              type: "data",
+              cursor: 2,
+              stream: "stdout",
+              chunk: "live-node-line\n",
+            });
+          }
+          if (decoded.header.t === "#data" && decoded.body.content === "live-node-line\n") {
+            clearTimeout(timer);
+            ws.close(1000, "done");
+            resolveDone();
+          }
+        });
+      });
+
+      expect(received.some((frame) => frame.body.content === "backfill-line\n")).toBe(true);
+      expect(received.some((frame) => frame.body.content === "live-node-line\n")).toBe(true);
+    } finally {
+      await handle.close();
+      await rm(tempDir, { recursive: true, force: true });
     }
   });
 });

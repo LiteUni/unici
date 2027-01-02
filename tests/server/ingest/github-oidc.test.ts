@@ -1019,4 +1019,245 @@ describe("github OIDC ingest and claim-token routes", () => {
     });
     expect(crossComplete.status).toBe(403);
   });
+
+  it("populates hydra_id, persists flakeLock, confirms public master defaultBranch before trustTier, and supports expand-plan and attempts/events", async () => {
+    clearJwksCache();
+    const { sign, jwksFetch } = await createTestOidcSigner();
+    const db = createNodeSqliteDatabase(":memory:");
+    await runMigrations(db);
+    const config = loadServerConfig({
+      UNICI_PUBLIC_BASE_URL: "https://ci.example.com",
+      UNICI_ALLOWED_OWNERS: "Acme",
+      UNICI_CLAIM_SECRET: "expand-secret",
+    });
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === "https://api.github.com/repos/Acme/MasterRepo") {
+        expect(init?.redirect).toBe("manual");
+        return Response.json({ default_branch: "master", private: false }, { status: 200 });
+      }
+      return jwksFetch(input, init);
+    };
+    const app = createGithubIngestRoutes({ db, config, fetchImpl });
+
+    const masterToken = await sign({
+      repository: "Acme/MasterRepo",
+      repository_id: "777",
+      repository_visibility: "public",
+      run_id: "9001",
+      run_attempt: "1",
+      sha: "sha-master-1",
+      event_name: "push",
+      ref: "refs/heads/master",
+    });
+    const planResp = await app.request("/api/v1/ingest/plan", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${masterToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        projectSlug: "Acme/MasterRepo",
+        jobsetName: "master",
+        commitSha: "sha-master-1",
+        gitRef: "refs/heads/master",
+        flakeLock: '{"version":7}',
+        defaultBranch: "evil-branch",
+        trustTier: "trusted_only",
+        builds: [
+          {
+            attrPath: "ci",
+            system: "aarch64-darwin",
+            drvPath: "fallback:gha:9001:10",
+            nixName: "ci",
+            outputs: [],
+          },
+        ],
+      }),
+    });
+    expect(planResp.status).toBe(201);
+    const planData = (await planResp.json()) as {
+      evaluationId: string;
+      evaluation: { trustTier: string; hydraId: number | null; flakeLock: string | null };
+      builds: Array<{ id: string }>;
+    };
+    expect(planData.evaluation.trustTier).toBe("trusted_only");
+    expect(typeof planData.evaluation.hydraId).toBe("number");
+    expect(planData.evaluation.flakeLock).toBe('{"version":7}');
+
+    const projRow = await db.first<{ default_branch: string; default_branch_confirmed: number }>(
+      "SELECT default_branch, default_branch_confirmed FROM projects WHERE slug = 'acme/masterrepo'",
+    );
+    expect(projRow).toEqual({ default_branch: "master", default_branch_confirmed: 1 });
+
+    // Create fallback attempt on synthetic placeholder, append a log chunk, then expand-plan
+    const placeholderId = planData.builds[0]!.id;
+    const attempt = await createAttempt(db, { buildId: placeholderId, providerId: "cirrus" });
+    const claimToken = await signClaimToken({
+      attemptId: attempt.id,
+      exp: Math.floor(Date.now() / 1000) + 600,
+      secret: "expand-secret",
+    });
+    const claimResp = await app.request("/api/v1/attempts/claim", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: claimToken }),
+    });
+    expect(claimResp.status).toBe(200);
+    const claimData = (await claimResp.json()) as {
+      commitSha?: string;
+      gitRef?: string | null;
+      repoUrl?: string;
+    };
+    expect(claimData.commitSha).toBe("sha-master-1");
+    expect(claimData.gitRef).toBe("refs/heads/master");
+    expect(claimData.repoUrl).toBe("https://github.com/Acme/MasterRepo");
+
+    // Seed log chunk on placeholder to verify FK-safe preservation during expand-plan
+    await db.run(
+      "INSERT INTO log_chunks (build_id, attempt_id, stream, encoding, payload, byte_length, created_at) VALUES (?, ?, 'stdout', 'plain', ?, ?, ?)",
+      [placeholderId, attempt.id, new TextEncoder().encode("eval log"), 8, Date.now()],
+    );
+
+    const expandResp = await app.request("/api/v1/attempts/expand-plan", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        token: claimToken,
+        flakeLock: '{"should":"not-overwrite"}',
+        builds: [
+          {
+            attrPath: "checks.aarch64-darwin.cached",
+            system: "aarch64-darwin",
+            drvPath: "/nix/store/cached.drv",
+            nixName: "cached",
+            isCached: true,
+            outputs: [{ name: "out", outPath: "/nix/store/cached-out" }],
+          },
+          {
+            attrPath: "checks.aarch64-darwin.real",
+            system: "aarch64-darwin",
+            drvPath: "/nix/store/real.drv",
+            nixName: "real",
+            isCached: false,
+            outputs: [{ name: "out", outPath: "/nix/store/real-out" }],
+          },
+        ],
+      }),
+    });
+    expect(expandResp.status).toBe(200);
+    const expandData = (await expandResp.json()) as {
+      activeBuildId: string;
+      builds: Array<{ id: string; drvPath: string; status: string }>;
+    };
+    expect(expandData.builds.some((b) => b.id === placeholderId)).toBe(false);
+    const realBuild = expandData.builds.find((b) => b.drvPath === "/nix/store/real.drv")!;
+    expect(expandData.activeBuildId).toBe(realBuild.id);
+    expect(realBuild.status).toBe("running");
+    expect((await readLogChunks(db, { buildId: realBuild.id })).length).toBe(1);
+    const evalRow = await db.first<{ flake_lock: string | null }>(
+      "SELECT flake_lock FROM evaluations WHERE id = ?",
+      [planData.evaluationId],
+    );
+    expect(evalRow?.flake_lock).toBe('{"version":7}');
+
+    // attempts/events streams logs, outputs, and status updates
+    const eventsResp = await app.request("/api/v1/attempts/events", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        token: claimToken,
+        events: [
+          {
+            drvPath: "/nix/store/real.drv",
+            stream: "stderr",
+            chunk: "compiling real\n",
+            status: "succeeded",
+            outputs: [{ name: "out", outPath: "/nix/store/real-out" }],
+          },
+        ],
+      }),
+    });
+    expect(eventsResp.status).toBe(200);
+    const refreshedReal = await getBuildById(db, realBuild.id);
+    expect(refreshedReal?.status).toBe("succeeded");
+    expect(refreshedReal?.outputs.map((o) => o.outPath)).toEqual(["/nix/store/real-out"]);
+    expect((await readLogChunks(db, { buildId: realBuild.id })).length).toBe(2);
+
+    // Pre-validation in /api/v1/ingest/events rejects batch with 403 before mutating earlier items
+    const ingest403 = await app.request("/api/v1/ingest/events", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${masterToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        evaluationId: planData.evaluationId,
+        events: [
+          { drvPath: "/nix/store/cached.drv", chunk: "should-not-persist\n" },
+          { drvPath: "/nix/store/real.drv", status: "failed_build" },
+        ],
+      }),
+    });
+    expect(ingest403.status).toBe(403);
+    const cachedBuild = expandData.builds.find((b) => b.drvPath === "/nix/store/cached.drv")!;
+    expect((await readLogChunks(db, { buildId: cachedBuild.id })).length).toBe(0);
+
+    // Chunk/output-only /attempts/events without status cannot target another attempt's build
+    const otherAttempt = await createAttempt(db, { buildId: cachedBuild.id, providerId: "cirrus" });
+    const crossAttemptChunkResp = await app.request("/api/v1/attempts/events", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        token: claimToken,
+        events: [
+          {
+            drvPath: "/nix/store/cached.drv",
+            chunk: "spoofed-log\n",
+            outputs: [{ name: "out", outPath: "/nix/store/spoofed-out" }],
+          },
+        ],
+      }),
+    });
+    expect(crossAttemptChunkResp.status).toBe(403);
+    expect((await readLogChunks(db, { buildId: cachedBuild.id })).length).toBe(0);
+    expect(otherAttempt.id).toBeTruthy();
+
+    // /ingest/complete without buildId preserves failed builds when status is succeeded
+    await db.run("UPDATE builds SET status = 'failed_build' WHERE id = ?", [realBuild.id]);
+    const overwriteAttempt = await app.request("/api/v1/ingest/complete", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${masterToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        evaluationId: planData.evaluationId,
+        status: "succeeded",
+      }),
+    });
+    expect(overwriteAttempt.status).toBe(200);
+    expect(
+      ((await overwriteAttempt.json()) as { evaluation: { status: string } }).evaluation.status,
+    ).toBe("failed");
+
+    // /ingest/complete without buildId stays terminal 'failed' even when builds remain queued
+    await db.run("UPDATE builds SET status = 'queued' WHERE id = ?", [realBuild.id]);
+    const failedWhileQueued = await app.request("/api/v1/ingest/complete", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${masterToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        evaluationId: planData.evaluationId,
+        status: "failed",
+        evalError: "coordinator failed early",
+      }),
+    });
+    expect(failedWhileQueued.status).toBe(200);
+    expect(
+      ((await failedWhileQueued.json()) as { evaluation: { status: string } }).evaluation.status,
+    ).toBe("failed");
+  });
 });

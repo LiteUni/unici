@@ -302,4 +302,71 @@ describe("scheduler router", () => {
       expect(preferFresh.providerId).toBe("backup-healthy");
     }
   });
+
+  it("enforces case-insensitive allowedProjects scoping in selection and dispatch", async () => {
+    const { db, project, evaluation, build } = await setupDb();
+    const scopedToOther = makeProvider({
+      id: "other-project",
+      allowedProjects: ["other/repo"],
+      capabilities: {
+        systems: ["x86_64-linux"],
+        maxMemoryMb: 16_384,
+        maxDiskGb: 80,
+        maxTimeoutSec: 3600,
+        priority: 1,
+      },
+    });
+    const scopedToAcme = makeProvider({
+      id: "acme-only",
+      allowedProjects: ["ACME/Widgets"],
+      capabilities: {
+        systems: ["x86_64-linux"],
+        maxMemoryMb: 16_384,
+        maxDiskGb: 80,
+        maxTimeoutSec: 3600,
+        priority: 5,
+      },
+    });
+    const unscoped = makeProvider({
+      id: "shared",
+      capabilities: {
+        systems: ["x86_64-linux"],
+        maxMemoryMb: 16_384,
+        maxDiskGb: 80,
+        maxTimeoutSec: 3600,
+        priority: 10,
+      },
+    });
+
+    const selection = await selectEligibleProviders(db, [scopedToOther, scopedToAcme, unscoped], {
+      projectId: project.id,
+      projectSlug: "acme/widgets",
+      attrPath: build.attrPath,
+      system: build.system,
+      trustTier: "trusted_only",
+    });
+    expect(selection.eligibleProviders.map((p) => p.id)).toEqual(["acme-only", "shared"]);
+    expect(selection.rejected).toEqual([
+      { providerId: "other-project", reason: "project acme/widgets not allowed" },
+    ]);
+
+    const dispatched = await dispatchFallback({
+      db,
+      providers: [scopedToOther, scopedToAcme],
+      claimSecret: "super-secret",
+      serverUrl: "https://ci.example.com",
+      buildId: build.id,
+      evaluationId: evaluation.id,
+      projectId: project.id,
+      projectSlug: "acme/widgets",
+      attrPath: build.attrPath,
+      system: build.system,
+      drvPath: build.drvPath,
+      trustTier: "trusted_only",
+    });
+    expect(dispatched.dispatched).toBe(true);
+    if (dispatched.dispatched) {
+      expect(dispatched.providerId).toBe("acme-only");
+    }
+  });
 });

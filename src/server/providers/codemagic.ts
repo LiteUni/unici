@@ -26,6 +26,7 @@ export interface CodemagicProviderConfig {
   defaultBranch?: string;
   trustTier?: readonly TrustTier[];
   capabilities?: ProviderCapabilities;
+  allowedProjects?: readonly string[];
   baseUrl?: string;
   allowInsecureLocalhost?: boolean;
   fetchImpl?: typeof fetch;
@@ -58,6 +59,9 @@ export function createCodemagicProvider(config: CodemagicProviderConfig): Comput
     kind: "codemagic",
     capabilities,
     trustTier,
+    ...(config.allowedProjects && config.allowedProjects.length > 0
+      ? { allowedProjects: config.allowedProjects }
+      : {}),
 
     async dispatch(request: ProviderDispatchRequest): Promise<ProviderDispatchResult> {
       const workerEnv = buildWorkerEnv(request);
@@ -66,6 +70,7 @@ export function createCodemagicProvider(config: CodemagicProviderConfig): Comput
         : (config.defaultBranch ?? "main");
       const response = await fetchImpl(`${baseUrl}/api/v3/apps/${appId}/builds`, {
         method: "POST",
+        redirect: "manual",
         headers,
         body: JSON.stringify({
           workflowId: config.workflowId,
@@ -103,6 +108,7 @@ export function createCodemagicProvider(config: CodemagicProviderConfig): Comput
       const buildId = assertSafePathSegment(externalRunId, "codemagic buildId");
       const response = await fetchImpl(`${baseUrl}/api/v3/builds/${buildId}/cancel`, {
         method: "POST",
+        redirect: "manual",
         headers,
       });
       if (

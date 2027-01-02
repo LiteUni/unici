@@ -139,7 +139,7 @@ export default {
   async fetch(
     request: Request,
     env: CloudflareWorkerEnv,
-    _ctx: ExecutionContext,
+    ctx: ExecutionContext,
   ): Promise<Response> {
     const url = new URL(request.url);
     if (
@@ -159,6 +159,14 @@ export default {
 
     const config = loadServerConfig(env);
     const { db, close } = openWorkerDatabase(env);
+    const pendingBackground: Promise<unknown>[] = [];
+    const scheduleBackground = (promise: Promise<unknown>) => {
+      const tracked = promise.catch((error) => {
+        console.error(error);
+      });
+      pendingBackground.push(tracked);
+      ctx.waitUntil(tracked);
+    };
     try {
       const app = createApp({
         db,
@@ -169,13 +177,18 @@ export default {
         fallbackPolicyCache: workerFallbackPolicyCache,
         logStreamHub: createDurableObjectLogStreamHub(env.LOG_STREAM),
         logStreamUpgrade: createDurableObjectLogStreamUpgrade(env.LOG_STREAM),
+        scheduleBackground,
         onError: (error) => {
           console.error(error);
         },
       });
       return await app.fetch(request);
     } finally {
-      close();
+      if (pendingBackground.length === 0) {
+        close();
+      } else {
+        ctx.waitUntil(Promise.allSettled(pendingBackground).finally(close));
+      }
     }
   },
 

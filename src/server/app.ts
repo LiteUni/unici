@@ -32,7 +32,11 @@ import {
   createSpindleJetstreamEventHandler,
   drainJetstreamBurst,
 } from "./facades/spindle/jetstream.ts";
-import { buildPipelineChannelKey } from "./facades/spindle/mapping.ts";
+import {
+  assignWorkflowsAndSteps,
+  buildPipelineChannelKey,
+  filterWorkflowBuilds,
+} from "./facades/spindle/mapping.ts";
 import {
   createSpindleRoutes,
   type SpindleDeps,
@@ -49,7 +53,7 @@ export const defaultMaintenanceMaxBatches = 4;
 export const defaultSpindleCatchupBudgetMs = 250;
 
 const htmlContentSecurityPolicy =
-  "default-src 'none'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  "default-src 'none'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 export interface AppDeps {
   db: SqlDatabase;
@@ -66,6 +70,7 @@ export interface AppDeps {
   resolveDidKeys?: DidKeyResolver;
   spindleIdentity?: SpindleIdentity;
   spindleAdminDids?: readonly string[];
+  scheduleBackground?: (promise: Promise<unknown>) => void;
   getSpindleRepo?: SpindleDeps["getRepo"];
   onSpindleCatchupSync?: () => Promise<void>;
   loadFallbackPolicy?: GithubWebhookDeps["loadFallbackPolicy"];
@@ -406,6 +411,8 @@ export function createApp(deps: AppDeps): Hono {
       config: deps.config,
       caches,
       providers,
+      githubAppTokens,
+      githubInstallationId: deps.githubInstallationId,
       oidcJwksUrl: deps.oidcJwksUrl,
       fetchImpl: deps.fetchImpl,
       maxAttempts: deps.maxAttempts,
@@ -555,6 +562,7 @@ export function createApp(deps: AppDeps): Hono {
       fetchImpl: deps.fetchImpl,
       identity: deps.spindleIdentity,
       adminDids: deps.spindleAdminDids ?? deps.config.spindle.adminDids,
+      scheduleBackground: deps.scheduleBackground,
       getRepo: deps.getSpindleRepo,
       onCatchupSync: onSpindleCatchupSync,
       onCatchupError: reportError,
@@ -565,7 +573,7 @@ export function createApp(deps: AppDeps): Hono {
         const builds = await listBuildsForEvaluation(deps.db, evaluation.id);
         await dispatchQueuedBuilds({ evaluation, projectSlug: project.slug, builds });
       },
-      onRetry: async ({ originalEvaluation, project, jobId }) => {
+      onRetry: async ({ originalEvaluation, project, jobId, workflows }) => {
         const retried = await findOrCreateEvaluation(deps.db, {
           projectId: project.id,
           jobsetId: originalEvaluation.jobsetId,
@@ -576,9 +584,20 @@ export function createApp(deps: AppDeps): Hono {
           retry: true,
         });
         const originalBuilds = await listBuildsForEvaluation(deps.db, originalEvaluation.id);
-        const selectedBuilds = jobId
-          ? originalBuilds.filter((build) => build.id === jobId)
-          : originalBuilds;
+        let selectedBuilds = originalBuilds;
+        let subsetRetry = false;
+        if (jobId) {
+          selectedBuilds = originalBuilds.filter((build) => build.id === jobId);
+          subsetRetry = true;
+        } else if (workflows && workflows.length > 0) {
+          const matchedIds = new Set(
+            filterWorkflowBuilds(assignWorkflowsAndSteps(originalBuilds), workflows).map(
+              (entry) => entry.build.id,
+            ),
+          );
+          selectedBuilds = originalBuilds.filter((build) => matchedIds.has(build.id));
+          subsetRetry = true;
+        }
         if (selectedBuilds.length > 0) {
           const clonedBuilds = await upsertBuildPlan(deps.db, {
             evaluationId: retried.evaluation.id,
@@ -593,7 +612,7 @@ export function createApp(deps: AppDeps): Hono {
               isCached: build.isCached,
               priority: build.priority,
               trustTier: build.trustTier,
-              dependsOnDrvPaths: jobId ? [] : build.dependsOnDrvPaths,
+              dependsOnDrvPaths: subsetRetry ? [] : build.dependsOnDrvPaths,
               outputs: build.outputs.map((output) => ({
                 name: output.name,
                 outPath: output.outPath,

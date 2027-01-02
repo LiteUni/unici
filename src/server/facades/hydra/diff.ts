@@ -1,4 +1,6 @@
 import * as v from "valibot";
+import { toHydraNumericId } from "../../../shared/hydra-id.ts";
+export { toHydraNumericId };
 import type {
   Attempt,
   Build,
@@ -99,37 +101,8 @@ export interface JobsetEvalCounts {
   lastCheckedAtMs: number | null;
 }
 
-const positiveDigitsMinCode = 48;
-const positiveDigitsMaxCode = 57;
-
-function isAsciiDigits(value: string): boolean {
-  if (value.length === 0) {
-    return false;
-  }
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code < positiveDigitsMinCode || code > positiveDigitsMaxCode) {
-      return false;
-    }
-  }
-  return true;
-}
-
-export function toHydraNumericId(rawId: string): number {
-  if (isAsciiDigits(rawId)) {
-    const parsed = Number(rawId);
-    if (Number.isSafeInteger(parsed) && parsed > 0) {
-      return parsed;
-    }
-  }
-  // FNV-1a 32-bit masked to positive signed int for Hydra JSON numeric ID slots
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < rawId.length; index += 1) {
-    hash ^= rawId.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  const positive = hash & 0x7fffffff;
-  return positive === 0 ? 1 : positive;
+function resolveNumericId(id: string, hydraId: number | null | undefined): number {
+  return hydraId ?? toHydraNumericId(id);
 }
 
 export function toUnixSeconds(ms: number): number {
@@ -229,6 +202,7 @@ export function toHydraBuild(
   project: Project,
   jobset: Jobset,
   attempts: readonly Attempt[],
+  evaluationHydraId?: number | null,
 ): HydraBuild {
   const latestAttempt = attempts.length > 0 ? (attempts[attempts.length - 1] ?? null) : null;
   const firstAttempt = attempts.length > 0 ? (attempts[0] ?? null) : null;
@@ -241,10 +215,10 @@ export function toHydraBuild(
   const stopMs = build.finishedAt ?? latestAttempt?.finishedAt ?? null;
 
   return {
-    id: toHydraNumericId(build.id),
+    id: resolveNumericId(build.id, build.hydraId),
     project: project.slug,
     jobset: jobset.name,
-    jobsetevals: [toHydraNumericId(build.evaluationId)],
+    jobsetevals: [resolveNumericId(build.evaluationId, evaluationHydraId)],
     job: build.attrPath,
     system: build.system,
     nixname: build.nixName,
@@ -427,7 +401,7 @@ export function flakeLockToHydraInputs(
 
 export function toHydraEval(
   evaluation: Evaluation,
-  builds: readonly Pick<Build, "id" | "isCached">[],
+  builds: readonly Pick<Build, "id" | "isCached" | "hydraId">[],
   lock: FlakeLock | null,
 ): HydraEval {
   const evalDurationSec =
@@ -435,9 +409,9 @@ export function toHydraEval(
       ? Math.max(0, toUnixSeconds(evaluation.finishedAt - evaluation.startedAt))
       : undefined;
   return {
-    id: toHydraNumericId(evaluation.id),
+    id: resolveNumericId(evaluation.id, evaluation.hydraId),
     jobsetevalinputs: flakeLockToHydraInputs(evaluation, lock),
-    builds: builds.map((build) => toHydraNumericId(build.id)),
+    builds: builds.map((build) => resolveNumericId(build.id, build.hydraId)),
     hasnewbuilds: builds.some((build) => !build.isCached) ? 1 : 0,
     timestamp: toUnixSeconds(evaluation.createdAt),
     ...(evaluation.flakeRef !== null ? { flake: evaluation.flakeRef } : {}),

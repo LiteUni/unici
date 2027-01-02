@@ -96,6 +96,7 @@ export interface CirrusProviderConfig {
   workerCommand?: string;
   trustTier?: readonly TrustTier[];
   capabilities?: ProviderCapabilities;
+  allowedProjects?: readonly string[];
   baseUrl?: string;
   allowInsecureLocalhost?: boolean;
   fetchImpl?: typeof fetch;
@@ -109,7 +110,6 @@ export function buildCirrusInlineYaml(
 ): string {
   const workerEnv = buildWorkerEnv(request);
   const timeoutSec = Math.max(Math.min(request.requiredTimeoutSec, 7200), 60);
-  const command = config.workerCommand ?? "unici run-attempt";
   const lines = [
     "task:",
     `  name: ${JSON.stringify(`unici-${request.attemptId}`)}`,
@@ -118,7 +118,14 @@ export function buildCirrusInlineYaml(
     `    UNICI_SERVER_URL: ${JSON.stringify(workerEnv.UNICI_SERVER_URL)}`,
     `    UNICI_ATTEMPT_ID: ${JSON.stringify(workerEnv.UNICI_ATTEMPT_ID)}`,
     `    UNICI_CLAIM_TOKEN: ${JSON.stringify(workerEnv.UNICI_CLAIM_TOKEN)}`,
+    `    UNICI_PROJECT_SLUG: ${JSON.stringify(workerEnv.UNICI_PROJECT_SLUG)}`,
   ];
+  if (workerEnv.UNICI_COMMIT_SHA) {
+    lines.push(`    UNICI_COMMIT_SHA: ${JSON.stringify(workerEnv.UNICI_COMMIT_SHA)}`);
+  }
+  if (workerEnv.UNICI_GIT_REF) {
+    lines.push(`    UNICI_GIT_REF: ${JSON.stringify(workerEnv.UNICI_GIT_REF)}`);
+  }
   if (request.system.endsWith("-darwin")) {
     lines.push("  macos_instance:");
     lines.push(
@@ -132,8 +139,18 @@ export function buildCirrusInlineYaml(
     lines.push(`    cpu: ${cpu}`);
     lines.push(`    memory: ${memoryGb}G`);
   }
+  // Source nix-daemon.sh again before invoking unici in case the runner isolates script items
+  const scriptSteps = config.workerCommand
+    ? [config.workerCommand]
+    : [
+        'if [ -n "${UNICI_COMMIT_SHA:-}" ]; then git rev-parse --verify "${UNICI_COMMIT_SHA}^{commit}" >/dev/null 2>&1 || git fetch --depth=1 origin "$UNICI_COMMIT_SHA"; git checkout --detach "$UNICI_COMMIT_SHA"; fi',
+        'if ! command -v nix >/dev/null 2>&1; then curl --proto "=https" --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install --no-confirm; fi',
+        "if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh; fi; unici run-attempt",
+      ];
   lines.push("  script:");
-  lines.push(`    - ${JSON.stringify(command)}`);
+  for (const step of scriptSteps) {
+    lines.push(`    - ${JSON.stringify(step)}`);
+  }
   return lines.join("\n");
 }
 
@@ -164,6 +181,7 @@ export function createCirrusProvider(config: CirrusProviderConfig): ComputeProvi
   ): Promise<unknown> {
     const response = await fetchImpl(`${baseUrl}/graphql`, {
       method: "POST",
+      redirect: "manual",
       headers,
       body: JSON.stringify({ query, variables }),
     });
@@ -182,6 +200,9 @@ export function createCirrusProvider(config: CirrusProviderConfig): ComputeProvi
     kind: "cirrus",
     capabilities,
     trustTier,
+    ...(config.allowedProjects && config.allowedProjects.length > 0
+      ? { allowedProjects: config.allowedProjects }
+      : {}),
 
     async dispatch(request: ProviderDispatchRequest): Promise<ProviderDispatchResult> {
       const branch = request.gitRef?.startsWith("refs/heads/")

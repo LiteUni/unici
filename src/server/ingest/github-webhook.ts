@@ -12,6 +12,7 @@ import {
   listProjects,
   recordWebhookDelivery,
   releaseFailedBuildClaim,
+  updateProjectDefaultBranch,
   upsertBuildPlan,
   upsertJobset,
 } from "../db/repository.ts";
@@ -198,15 +199,36 @@ async function resolveWebhookProject(
   projects: readonly Project[],
   repository: v.InferOutput<typeof repositoryPayloadSchema>,
 ): Promise<Project | null> {
+  const defaultBranch = repository.default_branch?.trim();
+  const validDefaultBranch = defaultBranch && defaultBranch.length > 0 ? defaultBranch : undefined;
   const resolved = await resolveGitHubProject({
     db: deps.db,
     projects,
     repoFullName: repository.full_name,
     allowedOwners: deps.config.allowedOwners,
-    defaultBranch: repository.default_branch,
+    defaultBranch: validDefaultBranch,
     visibility: repository.private === false ? "public" : "private",
   });
-  return resolved.ok ? resolved.project : null;
+  if (!resolved.ok) {
+    return null;
+  }
+  if (
+    validDefaultBranch !== undefined &&
+    (resolved.project.defaultBranch !== validDefaultBranch ||
+      resolved.project.defaultBranchConfirmed !== true)
+  ) {
+    await updateProjectDefaultBranch(deps.db, {
+      projectId: resolved.project.id,
+      defaultBranch: validDefaultBranch,
+      confirmed: true,
+    });
+    return {
+      ...resolved.project,
+      defaultBranch: validDefaultBranch,
+      defaultBranchConfirmed: true,
+    };
+  }
+  return resolved.project;
 }
 
 interface ExistingEvalRow {

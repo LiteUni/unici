@@ -9,7 +9,11 @@ import {
   normalizeHttpUrl,
   postJsonWithRetry,
 } from "../src/cli/client/reporter.ts";
-import { parseNixEvalJobsOutput, type IngestPlanBuild } from "../src/shared/nix-eval.ts";
+import {
+  applyScheduledTargetsOverlay,
+  parseNixEvalJobsOutput,
+  type IngestPlanBuild,
+} from "../src/shared/nix-eval.ts";
 import {
   actionModeSchema,
   appendGithubKeyValues,
@@ -19,12 +23,16 @@ import {
   inferPrNumber,
   inferRunnerSystem,
   inferTrustTier,
+  parseBooleanInput,
   splitListInput,
   writeActionState,
   type ActionMode,
   type ActionState,
   type ResolvedActionMode,
 } from "./common.ts";
+
+const maxFlakeLockBytes = 524_288;
+const textEncoder = new TextEncoder();
 
 export interface ExecCaptureResult {
   exitCode: number | null;
@@ -59,6 +67,7 @@ const ingestPlanResponseSchema = v.looseObject({
       v.looseObject({
         id: v.pipe(v.string(), v.minLength(1)),
         drvPath: v.string(),
+        currentAttemptId: v.optional(v.nullable(v.string())),
       }),
     ),
   ),
@@ -195,6 +204,9 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
     throw new Error(`Invalid input mode: "${rawMode}" (expected auto, nix, or job)`);
   }
   const targetsFile = getActionInput("targets-file", env);
+  const scheduledTargetsFile = getActionInput("scheduled-targets-file", env);
+  const builtOutputsFile = getActionInput("built-outputs-file", env);
+  const finalize = parseBooleanInput(getActionInput("finalize", env), true, "finalize");
   const attrRoots = splitListInput(getActionInput("attr-roots", env));
   const cacheUrls = splitListInput(getActionInput("cache-urls", env));
   const buildLogFile = getActionInput("build-log-file", env);
@@ -248,7 +260,17 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
       const first = parsed.errors[0];
       throw new Error(`Evaluation target error in ${first?.attrPath}: ${first?.error}`);
     }
-    builds = parsed.builds;
+    if (scheduledTargetsFile) {
+      const rawScheduled = await readFileText(scheduledTargetsFile);
+      const parsedScheduled = parseNixEvalJobsOutput(rawScheduled);
+      if (parsedScheduled.errors.length > 0) {
+        const first = parsedScheduled.errors[0];
+        throw new Error(`Scheduled target error in ${first?.attrPath}: ${first?.error}`);
+      }
+      builds = applyScheduledTargetsOverlay(parsed.builds, parsedScheduled.builds);
+    } else {
+      builds = parsed.builds;
+    }
   } else {
     builds = await evaluateWithNixEvalJobs({
       flakeRef,
@@ -256,6 +278,17 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
       cacheUrls,
       exec,
     });
+  }
+
+  let flakeLock: string | undefined;
+  if (resolvedMode === "nix" && !flakeRef.includes(":")) {
+    const lockPath = join(flakeRef, "flake.lock");
+    if (await fileExists(lockPath)) {
+      const rawLock = await readFileText(lockPath);
+      if (textEncoder.encode(rawLock).byteLength <= maxFlakeLockBytes) {
+        flakeLock = rawLock;
+      }
+    }
   }
 
   const prNumber = inferPrNumber(env.GITHUB_REF);
@@ -268,6 +301,7 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
       commitSha,
       gitRef: env.GITHUB_REF ?? null,
       flakeRef: resolvedMode === "job" ? null : flakeRef,
+      ...(flakeLock !== undefined ? { flakeLock } : {}),
       trustTier,
       binding: {
         platform: "github",
@@ -289,6 +323,9 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
     syntheticDrvPath !== undefined
       ? planPayload.builds?.find((entry) => entry.drvPath === syntheticDrvPath)?.id
       : undefined;
+  const skipStatusDrvPaths = (planPayload.builds ?? [])
+    .filter((entry) => entry.currentAttemptId !== null && entry.currentAttemptId !== undefined)
+    .map((entry) => entry.drvPath);
 
   const stateFile = join(env.RUNNER_TEMP ?? tmpdir(), `unici-state-${crypto.randomUUID()}.json`);
   const state: ActionState = {
@@ -303,6 +340,10 @@ export async function runActionMain(deps: ActionMainDeps = {}): Promise<ActionMa
     jobsetName,
     commitSha,
     buildLogFile,
+    targetsFile,
+    builtOutputsFile,
+    finalize,
+    ...(skipStatusDrvPaths.length > 0 ? { skipStatusDrvPaths } : {}),
     cacheUrls,
     createdAt: now(),
   };

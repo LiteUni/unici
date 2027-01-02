@@ -4,6 +4,7 @@ import {
   addEvalBinding,
   findOrCreateEvaluation,
   getCursor,
+  getProjectByRepoDid,
   getProjectBySlug,
   listEvalBindings,
   setCursor,
@@ -61,6 +62,7 @@ interface TargetProjectMatch {
   slug: string;
   defaultBranch: string;
   knotDid: string | null;
+  repoDid: string | null;
 }
 
 function nonEmpty(value: string | undefined): string | null {
@@ -132,6 +134,16 @@ async function findEnabledTangledProject(
   db: SqlDatabase,
   repoRef: { did: string; name: string | null },
 ): Promise<TargetProjectMatch | null> {
+  const byRepoDid = await getProjectByRepoDid(db, repoRef.did);
+  if (byRepoDid && byRepoDid.enabled) {
+    return {
+      id: byRepoDid.id,
+      slug: byRepoDid.slug,
+      defaultBranch: byRepoDid.defaultBranch,
+      knotDid: byRepoDid.knotDid ?? null,
+      repoDid: byRepoDid.repoDid ?? repoRef.did,
+    };
+  }
   if (repoRef.name !== null) {
     const project = await getProjectBySlug(db, buildTangledProjectSlug(repoRef.did, repoRef.name));
     if (!project || !project.enabled || project.forge !== "tangled") {
@@ -142,6 +154,7 @@ async function findEnabledTangledProject(
       slug: project.slug,
       defaultBranch: project.defaultBranch,
       knotDid: project.knotDid ?? null,
+      repoDid: project.repoDid ?? null,
     };
   }
   const prefix = `${repoRef.did}/`;
@@ -151,8 +164,9 @@ async function findEnabledTangledProject(
     slug: string;
     default_branch: string;
     knot_did: string | null;
+    repo_did: string | null;
   }>(
-    `SELECT id, slug, default_branch, knot_did FROM projects
+    `SELECT id, slug, default_branch, knot_did, repo_did FROM projects
      WHERE forge = 'tangled' AND enabled = 1 AND (slug = ? OR substr(slug, 1, ?) = ?)
      LIMIT 2`,
     [repoRef.did, prefix.length, prefix],
@@ -166,6 +180,7 @@ async function findEnabledTangledProject(
     slug: match.slug,
     defaultBranch: match.default_branch,
     knotDid: match.knot_did,
+    repoDid: match.repo_did,
   };
 }
 
@@ -271,7 +286,9 @@ export function createSpindleJetstreamEventHandler(params: {
     let effectiveCommitSha = commitSha;
     const parsedSlug = parseSlugToRepo(project.slug);
     const isTrustedIssuer =
-      event.did === parsedSlug.did || (project.knotDid !== null && event.did === project.knotDid);
+      (project.repoDid !== null && event.did === project.repoDid) ||
+      event.did === parsedSlug.did ||
+      (project.knotDid !== null && event.did === project.knotDid);
     if (!isTrustedIssuer && !verifiedViaKnot) {
       // Third-party ATProto records must be confirmed via knot lookup and use the authoritative record returned
       if (!context.fetchKnotRecord) {
@@ -340,7 +357,7 @@ export function createSpindleJetstreamEventHandler(params: {
       await addEvalBinding(params.db, {
         evaluationId: evaluation.id,
         platform: "tangled",
-        repoDid: targetSlug.did,
+        repoDid: targetProject.repoDid ?? targetSlug.did,
         repoName: targetSlug.name,
         pipelineId: evaluation.id,
         pullRkey,

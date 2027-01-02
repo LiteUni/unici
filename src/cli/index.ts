@@ -41,6 +41,16 @@ export function createCli() {
         env: "UNICI_CLAIM_TOKEN",
         description: "OIDC bearer token or attempt claim token",
       },
+      oidc: {
+        type: Boolean,
+        default: false,
+        description:
+          "Mint and refresh GitHub Actions OIDC tokens from ACTIONS_ID_TOKEN_REQUEST_URL",
+      },
+      oidcAudience: {
+        type: Types.String(),
+        description: "Audience for GitHub Actions OIDC tokens (defaults to --server)",
+      },
       mode: {
         type: Types.Enum("ingest", "attempt"),
         description: "Streaming endpoint mode",
@@ -69,6 +79,9 @@ export function createCli() {
         drvPath: ctx.flags.drvPath,
         attemptId: ctx.flags.attemptId,
         token: ctx.flags.token ?? ctx.terminal.env.UNICI_INGEST_TOKEN,
+        oidc: ctx.flags.oidc,
+        oidcAudience: ctx.flags.oidcAudience,
+        env: ctx.terminal.env,
         mode: ctx.flags.mode,
         stream: ctx.flags.stream,
         chunkBytes: ctx.flags.chunkBytes,
@@ -99,6 +112,10 @@ export function createCli() {
         description: "Signed attempt claim token",
       },
       flakeRef: { type: Types.String(), description: "Flake reference override" },
+      command: {
+        type: Types.String(),
+        description: "Shell command override for synthetic fallback attempts",
+      },
       attrRoots: {
         type: Types.String(),
         description: "Comma-separated flake attribute roots to evaluate",
@@ -115,6 +132,7 @@ export function createCli() {
         attemptId: ctx.flags.attemptId,
         claimToken: ctx.flags.token,
         flakeRef: ctx.flags.flakeRef,
+        command: ctx.flags.command,
         attrRoots: splitCsvFlag(ctx.flags.attrRoots),
         targetsFile: ctx.flags.targetsFile,
         runnerName: ctx.flags.runnerName,

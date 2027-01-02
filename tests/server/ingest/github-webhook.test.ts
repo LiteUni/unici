@@ -275,16 +275,58 @@ systems = ["aarch64-darwin"]
       true,
     );
     expect(
-      await db.first<{ visibility: string }>(
-        "SELECT visibility FROM projects WHERE slug = 'acme/autorepo'",
+      await db.first<{
+        visibility: string;
+        default_branch: string;
+        default_branch_confirmed: number;
+      }>(
+        "SELECT visibility, default_branch, default_branch_confirmed FROM projects WHERE slug = 'acme/autorepo'",
       ),
-    ).toEqual({ visibility: "private" });
+    ).toEqual({ visibility: "private", default_branch: "main", default_branch_confirmed: 1 });
     expect(((await (await postPush("Acme/off")).json()) as { handled: boolean }).handled).toBe(
       false,
     );
     expect(((await (await postPush("Other/Repo")).json()) as { handled: boolean }).handled).toBe(
       false,
     );
+  });
+
+  it("updates default_branch_confirmed from verified webhook payloads", async () => {
+    const db = createNodeSqliteDatabase(":memory:");
+    await runMigrations(db);
+    await upsertProject(db, {
+      slug: "acme/master-repo",
+      displayName: "acme/master-repo",
+      forge: "github",
+      repoUrl: "https://github.com/acme/master-repo",
+      defaultBranch: "main",
+    });
+    const config = loadServerConfig({
+      UNICI_PUBLIC_BASE_URL: "https://ci.example.com",
+      UNICI_GITHUB_WEBHOOK_SECRET: "wh-secret",
+    });
+    const app = createGithubWebhookRoutes({ db, config });
+    const payload = JSON.stringify({
+      ref: "refs/heads/master",
+      after: "sha-master",
+      repository: { full_name: "acme/master-repo", default_branch: "master" },
+    });
+    const sig = await signGitHubWebhookPayload({ payload, secret: "wh-secret" });
+    const res = await app.request("/api/v1/webhooks/github", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "push",
+        "x-hub-signature-256": sig,
+      },
+      body: payload,
+    });
+    expect(res.status).toBe(200);
+    expect(
+      await db.first<{ default_branch: string; default_branch_confirmed: number }>(
+        "SELECT default_branch, default_branch_confirmed FROM projects WHERE slug = 'acme/master-repo'",
+      ),
+    ).toEqual({ default_branch: "master", default_branch_confirmed: 1 });
   });
 
   it("skips unmapped runner labels before loading fallback policy or trigger context", async () => {

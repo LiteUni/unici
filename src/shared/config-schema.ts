@@ -1,7 +1,11 @@
 import * as v from "valibot";
 
 export const uniciEvalConfigSchema = v.strictObject({
-  attr_roots: v.optional(v.array(v.pipe(v.string(), v.minLength(1))), []),
+  attr_roots: v.optional(v.array(v.pipe(v.string(), v.minLength(1))), [
+    "hydraJobs",
+    "checks",
+    "packages",
+  ]),
 });
 
 export const uniciFallbackConfigSchema = v.strictObject({
@@ -9,6 +13,7 @@ export const uniciFallbackConfigSchema = v.strictObject({
   exclude_workflows: v.optional(v.array(v.pipe(v.string(), v.minLength(1))), []),
   triggers: v.optional(v.array(v.pipe(v.string(), v.minLength(1))), []),
   systems: v.optional(v.array(v.pipe(v.string(), v.minLength(1))), []),
+  command: v.optional(v.pipe(v.string(), v.trim(), v.minLength(1))),
 });
 
 export const uniciConfigSchema = v.strictObject({

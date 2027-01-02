@@ -4,6 +4,7 @@ import type {
   AttemptStatus,
   Build,
   BuildStatus,
+  EvalBinding,
   EvaluationStatus,
   FailureKind,
   Jobset,
@@ -11,6 +12,7 @@ import type {
 } from "../../shared/protocol.ts";
 import {
   isFailingBuildStatus,
+  isPassingBuildStatus,
   type EvalDiffEntry,
   type EvalDiffResult,
   type FlakeLockDiff,
@@ -22,8 +24,11 @@ import type {
   DashboardProjectRow,
   EvaluationDetail,
   EvaluationSummary,
+  JobFilterParams,
+  JobHistoryDetail,
+  JobsetMatrix,
 } from "../facades/hydra/queries.ts";
-import { encodePathSegment, html, joinHtml, safeHref, type SafeHtml } from "./html.ts";
+import { encodePathSegment, html, joinHtml, rawHtml, safeHref, type SafeHtml } from "./html.ts";
 import { renderLayout, type BreadcrumbItem } from "./layout.ts";
 
 export interface ViewConfig {
@@ -239,6 +244,309 @@ function evalHref(evalId: string): string {
 
 function buildHref(buildId: string): string {
   return `/build/${encodePathSegment(buildId)}`;
+}
+
+function jobHref(slug: string, jobsetName: string, attrPath: string, system?: string): string {
+  const base = `/job/${encodePathSegment(slug)}/${encodePathSegment(jobsetName)}/${encodePathSegment(attrPath)}`;
+  return system ? `${base}?system=${encodeURIComponent(system)}` : base;
+}
+
+function shellQuoteSingle(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function isNonTerminalEvalStatus(status: EvaluationStatus): boolean {
+  return status === "pending" || status === "running";
+}
+
+function isNonTerminalBuildStatus(status: BuildStatus): boolean {
+  return status === "blocked" || status === "queued" || status === "running";
+}
+
+function hasActiveFilter(filter: JobFilterParams): boolean {
+  return filter.q.length > 0 || filter.system.length > 0 || filter.status !== "all";
+}
+
+function safeGithubRepoSlug(repoFullName: string | null): string | null {
+  if (!repoFullName) {
+    return null;
+  }
+  const parts = repoFullName.split("/");
+  if (parts.length !== 2) {
+    return null;
+  }
+  const [owner, repo] = parts;
+  if (!owner || !repo) {
+    return null;
+  }
+  for (const part of [owner, repo]) {
+    if (part === "." || part === "..") {
+      return null;
+    }
+    for (let index = 0; index < part.length; index += 1) {
+      const ch = part.charCodeAt(index);
+      const isAlphaNum =
+        (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+      if (!isAlphaNum && ch !== 45 && ch !== 46 && ch !== 95) {
+        return null;
+      }
+    }
+  }
+  return `${owner}/${repo}`;
+}
+
+function matrixTileDescriptor(status: BuildStatus): { symbol: string; tileClass: string } {
+  switch (status) {
+    case "succeeded":
+      return { symbol: "✓", tileClass: "matrix-tile matrix-tile-ok" };
+    case "cached":
+      return { symbol: "●", tileClass: "matrix-tile matrix-tile-cached" };
+    case "failed_build":
+    case "dependency_failed":
+    case "aborted_infra":
+      return { symbol: "✕", tileClass: "matrix-tile matrix-tile-err" };
+    case "running":
+    case "queued":
+      return { symbol: "…", tileClass: "matrix-tile matrix-tile-info" };
+    case "blocked":
+      return { symbol: "…", tileClass: "matrix-tile matrix-tile-warn" };
+    case "cancelled":
+      return { symbol: "⊘", tileClass: "matrix-tile matrix-tile-neutral" };
+  }
+}
+
+function renderFilterBar(options: {
+  action: string;
+  clearHref: string;
+  hiddenFields?: readonly { name: string; value: string }[];
+  filter: JobFilterParams;
+  availableSystems: readonly string[];
+  idPrefix: string;
+}): SafeHtml {
+  const systems = new Set(options.availableSystems);
+  if (options.filter.system.length > 0) {
+    systems.add(options.filter.system);
+  }
+  const sortedSystems = [...systems].toSorted((left, right) => left.localeCompare(right));
+  const queryId = `${options.idPrefix}-q`;
+  const systemId = `${options.idPrefix}-system`;
+  const statusId = `${options.idPrefix}-status`;
+  const statusOptions: readonly { value: JobFilterParams["status"]; label: string }[] = [
+    { value: "all", label: "All" },
+    { value: "failing", label: "Failing" },
+    { value: "changed", label: "Changed" },
+    { value: "uncached", label: "Uncached" },
+  ];
+
+  return html`
+    <form class="filter-bar" method="get" action="${options.action}">
+      ${joinHtml(
+        (options.hiddenFields ?? []).map(
+          (field) => html`<input type="hidden" name="${field.name}" value="${field.value}" />`,
+        ),
+      )}
+      <div class="filter-field filter-field-grow">
+        <label for="${queryId}">Job</label>
+        <input
+          id="${queryId}"
+          class="filter-input"
+          type="search"
+          name="q"
+          value="${options.filter.q}"
+          placeholder="Substring of attrPath"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck="false"
+        />
+      </div>
+      <div class="filter-field">
+        <label for="${systemId}">System</label>
+        <select id="${systemId}" class="filter-select" name="system">
+          <option value="" ${options.filter.system.length === 0 ? rawHtml("selected") : null}>
+            All systems
+          </option>
+          ${joinHtml(
+            sortedSystems.map(
+              (sys) =>
+                html`<option
+                  value="${sys}"
+                  ${options.filter.system === sys ? rawHtml("selected") : null}
+                >
+                  ${sys}
+                </option>`,
+            ),
+          )}
+        </select>
+      </div>
+      <div class="filter-field">
+        <label for="${statusId}">Status</label>
+        <select id="${statusId}" class="filter-select" name="status">
+          ${joinHtml(
+            statusOptions.map(
+              (opt) =>
+                html`<option
+                  value="${opt.value}"
+                  ${options.filter.status === opt.value ? rawHtml("selected") : null}
+                >
+                  ${opt.label}
+                </option>`,
+            ),
+          )}
+        </select>
+      </div>
+      <div class="filter-actions">
+        <button class="button-link" type="submit">Apply</button>
+        ${hasActiveFilter(options.filter) ? html`<a class="button-link" href="${options.clearHref}">Clear</a>` : null}
+      </div>
+    </form>
+  `;
+}
+
+function renderJobsetMatrixSection(
+  project: Project,
+  jobset: Jobset,
+  matrix: JobsetMatrix,
+  filter: JobFilterParams,
+): SafeHtml {
+  const baseHref = jobsetHref(project.slug, jobset.name);
+  const filterActive = hasActiveFilter(filter);
+
+  const headerCells = matrix.evaluations.map((evaluation) => {
+    const shortSha = evaluation.commitSha.slice(0, 7);
+    const evalLabel = labelForEvalStatus(evaluation.status);
+    return html`
+      <th class="matrix-eval-col" scope="col">
+        <a
+          class="matrix-eval-link"
+          href="${evalHref(evaluation.id)}"
+          title="Eval ${shortId(evaluation.id)} (${evaluation.commitSha}, #${evaluation.runSeq}) — ${evalLabel}"
+        >
+          <span class="mono">${shortSha}</span>
+          <span class="matrix-eval-meta">#${evaluation.runSeq}</span>
+        </a>
+      </th>
+    `;
+  });
+
+  const bodyRows = matrix.rows.map((row) => {
+    const tiles = matrix.evaluations.map((evaluation) => {
+      const cell = row.cellsByEvalId.get(evaluation.id);
+      if (!cell) {
+        return html`<td class="matrix-cell">
+          <span class="matrix-tile matrix-tile-empty" aria-label="Not built">—</span>
+        </td>`;
+      }
+      const { symbol, tileClass } = matrixTileDescriptor(cell.status);
+      const label = labelForBuildStatus(cell.status);
+      return html`<td class="matrix-cell">
+        <a
+          class="${tileClass}"
+          href="${buildHref(cell.buildId)}"
+          title="${row.attrPath} (${row.system}) — ${label}"
+          aria-label="${row.attrPath} (${row.system}), eval #${evaluation.runSeq}: ${label}"
+          ><span aria-hidden="true">${symbol}</span></a
+        >
+      </td>`;
+    });
+
+    return html`
+      <tr>
+        <th class="matrix-sticky-col matrix-job-cell" scope="row">
+          <a
+            class="matrix-job-link mono"
+            href="${jobHref(project.slug, jobset.name, row.attrPath, row.system)}"
+            title="${row.attrPath}"
+            >${row.attrPath}</a
+          >
+          <span class="system-tag mono">${row.system}</span>
+        </th>
+        ${joinHtml(tiles)}
+      </tr>
+    `;
+  });
+
+  return html`
+    <section class="section" aria-labelledby="jobset-matrix-heading">
+      <div class="section-header">
+        <h2 id="jobset-matrix-heading">Jobs matrix</h2>
+        <a class="button-link button-link-sm" href="${baseHref}/shield">Badge SVG</a>
+      </div>
+      ${renderFilterBar({
+        action: baseHref,
+        clearHref: `${baseHref}?tab=jobs`,
+        hiddenFields: [{ name: "tab", value: "jobs" }],
+        filter,
+        availableSystems: matrix.availableSystems,
+        idPrefix: "matrix-filter",
+      })}
+      <p class="matrix-notice muted">
+        Showing ${matrix.rows.length} of ${matrix.totalMatchedRows} jobs across latest
+        ${matrix.evaluations.length}
+        evaluations${
+          matrix.truncated
+            ? ` (limited to first ${matrix.rowLimit}; narrow filters to see more)`
+            : ""
+        }.
+      </p>
+      ${
+        matrix.rows.length === 0
+          ? html`<p class="muted">
+              ${
+                filterActive
+                  ? "No jobs match the active filters."
+                  : "No builds recorded in the latest evaluations yet."
+              }
+            </p>`
+          : html`
+              <div class="matrix-wrap">
+                <table class="matrix-table">
+                  <thead>
+                    <tr>
+                      <th class="matrix-sticky-col" scope="col">Job</th>
+                      ${joinHtml(headerCells)}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${joinHtml(bodyRows)}
+                  </tbody>
+                </table>
+              </div>
+              <p class="matrix-legend muted">
+                <span class="matrix-legend-item"
+                  ><span class="matrix-tile matrix-tile-ok matrix-tile-sm" aria-hidden="true"
+                    >✓</span
+                  >
+                  Succeeded</span
+                >
+                <span class="matrix-legend-item"
+                  ><span class="matrix-tile matrix-tile-cached matrix-tile-sm" aria-hidden="true"
+                    >●</span
+                  >
+                  Cached</span
+                >
+                <span class="matrix-legend-item"
+                  ><span class="matrix-tile matrix-tile-err matrix-tile-sm" aria-hidden="true"
+                    >✕</span
+                  >
+                  Failed</span
+                >
+                <span class="matrix-legend-item"
+                  ><span class="matrix-tile matrix-tile-info matrix-tile-sm" aria-hidden="true"
+                    >…</span
+                  >
+                  Pending/running</span
+                >
+                <span class="matrix-legend-item"
+                  ><span class="matrix-tile matrix-tile-neutral matrix-tile-sm" aria-hidden="true"
+                    >⊘</span
+                  >
+                  Cancelled</span
+                >
+              </p>
+            `
+      }
+    </section>
+  `;
 }
 
 function renderEvaluationTable(rows: readonly EvaluationSummary[], showProject: boolean): SafeHtml {
@@ -601,13 +909,36 @@ export function renderJobsetView(
   project: Project,
   jobset: Jobset,
   counts: JobsetEvalCounts,
-  evaluations: readonly EvaluationSummary[],
+  options: {
+    activeTab: "jobs" | "evals";
+    evaluations: readonly EvaluationSummary[];
+    matrix: JobsetMatrix | null;
+    filter: JobFilterParams;
+  },
 ): string {
+  const baseHref = jobsetHref(project.slug, jobset.name);
   const breadcrumbs: BreadcrumbItem[] = [
     { label: "Dashboard", href: "/" },
     { label: project.slug, href: projectHref(project.slug) },
     { label: jobset.name },
   ];
+
+  const tabContent =
+    options.activeTab === "jobs" && options.matrix !== null
+      ? renderJobsetMatrixSection(project, jobset, options.matrix, options.filter)
+      : html`
+          <section class="section" aria-labelledby="jobset-evals-heading">
+            <div class="section-header">
+              <h2 id="jobset-evals-heading">Recent evaluations</h2>
+              <a
+                class="button-link button-link-sm"
+                href="${jobsetEvalsHref(project.slug, jobset.name)}"
+                >All evaluations</a
+              >
+            </div>
+            ${renderEvaluationTable(options.evaluations, false)}
+          </section>
+        `;
 
   const body = html`
     <div class="page-header">
@@ -653,17 +984,23 @@ export function renderJobsetView(
           ><span class="summary-count">${counts.scheduledCount}</span>
         </li>
       </ul>
+      <nav class="tabs" aria-label="Jobset views">
+        <a
+          class="tab"
+          href="${baseHref}?tab=jobs"
+          aria-current="${options.activeTab === "jobs" ? "page" : "false"}"
+          >Jobs</a
+        >
+        <a
+          class="tab"
+          href="${baseHref}?tab=evals"
+          aria-current="${options.activeTab === "evals" ? "page" : "false"}"
+          >Evaluations</a
+        >
+      </nav>
     </div>
 
-    <section class="section" aria-labelledby="jobset-evals-heading">
-      <div class="section-header">
-        <h2 id="jobset-evals-heading">Recent evaluations</h2>
-        <a class="button-link button-link-sm" href="${jobsetEvalsHref(project.slug, jobset.name)}"
-          >All evaluations</a
-        >
-      </div>
-      ${renderEvaluationTable(evaluations, false)}
-    </section>
+    ${tabContent}
   `;
 
   return renderLayout({
@@ -671,7 +1008,7 @@ export function renderJobsetView(
     instanceName: config.instanceName,
     cssPath: config.cssPath,
     breadcrumbs,
-    alternateJsonUrl: `${jobsetHref(project.slug, jobset.name)}?format=json`,
+    alternateJsonUrl: `${baseHref}?format=json`,
     body,
   });
 }
@@ -899,13 +1236,142 @@ function renderFlakeLockDiffSection(diff: FlakeLockDiff | null): SafeHtml {
   `;
 }
 
+function renderEvalBindingsMeta(bindings: readonly EvalBinding[]): SafeHtml {
+  if (bindings.length === 0) {
+    return html``;
+  }
+  const items: SafeHtml[] = [];
+  for (const binding of bindings) {
+    if (binding.platform === "github") {
+      const repoSlug = safeGithubRepoSlug(binding.repoFullName);
+      const repoHref = repoSlug ? safeHref(`https://github.com/${repoSlug}`) : null;
+      const runHref =
+        repoSlug && binding.workflowRunId
+          ? safeHref(
+              `https://github.com/${repoSlug}/actions/runs/${encodeURIComponent(binding.workflowRunId)}`,
+            )
+          : null;
+      const prHref =
+        repoSlug && binding.prNumber !== null
+          ? safeHref(`https://github.com/${repoSlug}/pull/${binding.prNumber}`)
+          : null;
+      if (binding.repoFullName) {
+        items.push(html`
+          <div class="meta-item">
+            <dt>GitHub repo</dt>
+            <dd class="mono">
+              ${repoHref ? html`<a href="${repoHref}">${binding.repoFullName}</a>` : binding.repoFullName}
+            </dd>
+          </div>
+        `);
+      }
+      if (binding.workflowRunId) {
+        items.push(html`
+          <div class="meta-item">
+            <dt>Workflow run</dt>
+            <dd class="mono">
+              ${runHref ? html`<a href="${runHref}">${binding.workflowRunId}</a>` : binding.workflowRunId}
+            </dd>
+          </div>
+        `);
+      }
+      if (binding.prNumber !== null) {
+        items.push(html`
+          <div class="meta-item">
+            <dt>Pull request</dt>
+            <dd class="mono">
+              ${prHref ? html`<a href="${prHref}">#${binding.prNumber}</a>` : `#${binding.prNumber}`}
+            </dd>
+          </div>
+        `);
+      }
+    } else {
+      const externalLink = safeHref(binding.externalRef);
+      if (binding.repoDid) {
+        items.push(html`
+          <div class="meta-item meta-item-wide">
+            <dt>Tangled repo DID</dt>
+            <dd class="mono">${binding.repoDid}</dd>
+          </div>
+        `);
+      }
+      if (binding.pipelineId) {
+        items.push(html`
+          <div class="meta-item meta-item-wide">
+            <dt>Tangled pipeline</dt>
+            <dd class="mono">
+              ${
+                externalLink
+                  ? html`<a href="${externalLink}">${binding.pipelineId}</a>`
+                  : binding.pipelineId
+              }
+            </dd>
+          </div>
+        `);
+      }
+      if (binding.pullRkey) {
+        items.push(html`
+          <div class="meta-item">
+            <dt>Tangled pull</dt>
+            <dd class="mono">${binding.pullRkey}</dd>
+          </div>
+        `);
+      }
+    }
+  }
+  return joinHtml(items);
+}
+
+interface SystemBreakdown {
+  system: string;
+  total: number;
+  passed: number;
+  failed: number;
+  pending: number;
+}
+
+function computeSystemBreakdowns(builds: readonly Build[]): SystemBreakdown[] {
+  const bySystem = new Map<string, SystemBreakdown>();
+  for (const build of builds) {
+    let entry = bySystem.get(build.system);
+    if (!entry) {
+      entry = { system: build.system, total: 0, passed: 0, failed: 0, pending: 0 };
+      bySystem.set(build.system, entry);
+    }
+    entry.total += 1;
+    if (isPassingBuildStatus(build.status)) {
+      entry.passed += 1;
+    } else if (isFailingBuildStatus(build.status)) {
+      entry.failed += 1;
+    } else {
+      entry.pending += 1;
+    }
+  }
+  return [...bySystem.values()].toSorted((left, right) => left.system.localeCompare(right.system));
+}
+
+function matchesEvalBuildFilter(build: Build, filter: JobFilterParams): boolean {
+  if (filter.q.length > 0 && !build.attrPath.toLowerCase().includes(filter.q.toLowerCase())) {
+    return false;
+  }
+  if (filter.system.length > 0 && build.system !== filter.system) {
+    return false;
+  }
+  if (filter.status === "uncached") {
+    return !build.isCached && build.status !== "cached";
+  }
+  return true;
+}
+
 export function renderEvaluationView(
   config: ViewConfig,
   detail: EvaluationDetail,
   diff: EvalDiffResult,
   flakeLockDiff: FlakeLockDiff | null,
+  filter: JobFilterParams = { q: "", system: "", status: "all" },
 ): string {
   const { evaluation, project, jobset, previousEvaluation, attemptCountsByBuild } = detail;
+  const pageHref = evalHref(evaluation.id);
   const breadcrumbs: BreadcrumbItem[] = [
     { label: "Dashboard", href: "/" },
     { label: project.slug, href: projectHref(project.slug) },
@@ -913,7 +1379,63 @@ export function renderEvaluationView(
     { label: `Eval ${shortId(evaluation.id)}` },
   ];
 
+  const systems = computeSystemBreakdowns(detail.builds);
+  const filterActive = hasActiveFilter(filter);
+  const showFailingOnly = filter.status === "failing";
+  const showChangedOnly = filter.status === "changed";
+
+  const filteredNewlyFailing = diff.newlyFailing.filter((entry) =>
+    matchesEvalBuildFilter(entry.build, filter),
+  );
+  const filteredStillFailing = showChangedOnly
+    ? []
+    : diff.stillFailing.filter((entry) => matchesEvalBuildFilter(entry.build, filter));
+  const filteredNewlySucceeding = showFailingOnly
+    ? []
+    : diff.newlySucceeding.filter((entry) => matchesEvalBuildFilter(entry.build, filter));
+  const filteredRunningQueued =
+    showFailingOnly || showChangedOnly
+      ? []
+      : [...diff.running, ...diff.queued].filter((build) => matchesEvalBuildFilter(build, filter));
+  const filteredBlocked =
+    showFailingOnly || showChangedOnly
+      ? []
+      : diff.blocked.filter((build) => matchesEvalBuildFilter(build, filter));
+  const filteredAdded = showFailingOnly
+    ? []
+    : diff.added.filter((build) => matchesEvalBuildFilter(build, filter));
+  const filteredRemoved = showFailingOnly
+    ? []
+    : diff.removed.filter((build) => matchesEvalBuildFilter(build, filter));
+  const filteredFirstEvalFailing =
+    previousEvaluation === null && !showChangedOnly
+      ? detail.builds.filter(
+          (build) => isFailingBuildStatus(build.status) && matchesEvalBuildFilter(build, filter),
+        )
+      : [];
+  const filteredSucceeded =
+    showFailingOnly || showChangedOnly
+      ? []
+      : diff.succeeded.filter((build) => matchesEvalBuildFilter(build, filter));
+  const filteredCached =
+    showFailingOnly || showChangedOnly
+      ? []
+      : diff.cached.filter((build) => matchesEvalBuildFilter(build, filter));
+
+  const visibleCount =
+    filteredNewlyFailing.length +
+    filteredStillFailing.length +
+    filteredNewlySucceeding.length +
+    filteredRunningQueued.length +
+    filteredBlocked.length +
+    filteredAdded.length +
+    filteredRemoved.length +
+    filteredFirstEvalFailing.length +
+    filteredSucceeded.length +
+    filteredCached.length;
+
   const hasBuildsOrDiff = detail.builds.length > 0 || diff.removed.length > 0;
+  const autoRefreshSec = isNonTerminalEvalStatus(evaluation.status) ? 5 : undefined;
 
   const body = html`
     <div class="page-header">
@@ -925,9 +1447,10 @@ export function renderEvaluationView(
             ? html`<span class="badge badge-warn">Sandboxed</span>`
             : null
         }
+        ${autoRefreshSec !== undefined ? html`<span class="muted">Auto-refreshing every ${autoRefreshSec}s</span>` : null}
       </div>
       <dl class="meta-list">
-        <div class="meta-item">
+        <div class="meta-item meta-item-wide">
           <dt>Commit</dt>
           <dd class="mono">${evaluation.commitSha}</dd>
         </div>
@@ -959,6 +1482,7 @@ export function renderEvaluationView(
           <dt>Duration</dt>
           <dd class="mono">${formatDuration(evaluation.startedAt, evaluation.finishedAt)}</dd>
         </div>
+        ${renderEvalBindingsMeta(detail.bindings)}
       </dl>
       ${evaluation.evalError ? html`<div class="error-box" role="alert">${evaluation.evalError}</div>` : null}
       <ul class="summary-strip" aria-label="Evaluation build counts">
@@ -995,131 +1519,177 @@ export function renderEvaluationView(
           ><span class="summary-count">${diff.blocked.length}</span>
         </li>
       </ul>
+      ${
+        systems.length > 0
+          ? html`
+              <ul class="system-strip" aria-label="Per-system breakdown">
+                ${joinHtml(
+                  systems.map(
+                    (sys) => html`
+                      <li>
+                        <a
+                          class="pill"
+                          href="${pageHref}?system=${encodeURIComponent(sys.system)}"
+                          aria-current="${filter.system === sys.system ? "page" : "false"}"
+                        >
+                          <span class="mono">${sys.system}</span>
+                          <span class="num"
+                            >${sys.passed} ok / ${sys.failed} fail / ${sys.pending} pending</span
+                          >
+                        </a>
+                      </li>
+                    `,
+                  ),
+                )}
+              </ul>
+            `
+          : null
+      }
     </div>
 
     ${renderFlakeLockDiffSection(flakeLockDiff)}
     ${
+      hasBuildsOrDiff
+        ? html`
+            <section class="section" aria-label="Filter evaluation builds">
+              ${renderFilterBar({
+                action: pageHref,
+                clearHref: pageHref,
+                filter,
+                availableSystems: systems.map((sys) => sys.system),
+                idPrefix: "eval-filter",
+              })}
+              ${
+                filterActive
+                  ? html`<p class="muted">
+                      Showing ${visibleCount} matching entries across ${detail.builds.length}
+                      builds.
+                    </p>`
+                  : null
+              }
+            </section>
+          `
+        : null
+    }
+    ${
       !hasBuildsOrDiff
         ? html`<p class="muted">No builds were planned for this evaluation.</p>`
-        : html`
-            ${
-              diff.newlyFailing.length > 0
-                ? html`
-                    <section class="section" aria-labelledby="newly-failing-heading">
-                      <h2 id="newly-failing-heading">
-                        Newly failing (${diff.newlyFailing.length})
-                      </h2>
-                      ${renderDiffBuildTable(diff.newlyFailing, attemptCountsByBuild)}
-                    </section>
-                  `
-                : null
-            }
-            ${
-              diff.stillFailing.length > 0
-                ? html`
-                    <section class="section" aria-labelledby="still-failing-heading">
-                      <h2 id="still-failing-heading">
-                        Still failing (${diff.stillFailing.length})
-                      </h2>
-                      ${renderDiffBuildTable(diff.stillFailing, attemptCountsByBuild)}
-                    </section>
-                  `
-                : null
-            }
-            ${
-              diff.newlySucceeding.length > 0
-                ? html`
-                    <section class="section" aria-labelledby="newly-succeeding-heading">
-                      <h2 id="newly-succeeding-heading">
-                        Newly succeeding (${diff.newlySucceeding.length})
-                      </h2>
-                      ${renderDiffBuildTable(diff.newlySucceeding, attemptCountsByBuild)}
-                    </section>
-                  `
-                : null
-            }
-            ${
-              diff.running.length > 0 || diff.queued.length > 0
-                ? html`
-                    <section class="section" aria-labelledby="in-progress-heading">
-                      <h2 id="in-progress-heading">
-                        Running and queued (${diff.running.length + diff.queued.length})
-                      </h2>
-                      ${renderPlainBuildTable([...diff.running, ...diff.queued], attemptCountsByBuild, true)}
-                    </section>
-                  `
-                : null
-            }
-            ${
-              diff.blocked.length > 0
-                ? html`
-                    <section class="section" aria-labelledby="blocked-heading">
-                      <h2 id="blocked-heading">Blocked (${diff.blocked.length})</h2>
-                      ${renderPlainBuildTable(diff.blocked, attemptCountsByBuild, true)}
-                    </section>
-                  `
-                : null
-            }
-            ${
-              diff.added.length > 0
-                ? html`
-                    <section class="section" aria-labelledby="added-heading">
-                      <h2 id="added-heading">
-                        Added since previous evaluation (${diff.added.length})
-                      </h2>
-                      ${renderPlainBuildTable(diff.added, attemptCountsByBuild, true)}
-                    </section>
-                  `
-                : null
-            }
-            ${
-              diff.removed.length > 0
-                ? html`
-                    <section class="section" aria-labelledby="removed-heading">
-                      <h2 id="removed-heading">
-                        Removed since previous evaluation (${diff.removed.length})
-                      </h2>
-                      ${renderPlainBuildTable(diff.removed, attemptCountsByBuild, false)}
-                    </section>
-                  `
-                : null
-            }
-            ${
-              previousEvaluation === null &&
-              detail.builds.some((build) => isFailingBuildStatus(build.status))
-                ? html`
-                    <section class="section" aria-labelledby="failing-heading">
-                      <h2 id="failing-heading">Failing</h2>
-                      ${renderPlainBuildTable(
-                        detail.builds.filter((build) => isFailingBuildStatus(build.status)),
-                        attemptCountsByBuild,
-                        true,
-                      )}
-                    </section>
-                  `
-                : null
-            }
-            ${
-              diff.succeeded.length > 0
-                ? html`
-                    <section class="section" aria-labelledby="succeeded-heading">
-                      <h2 id="succeeded-heading">Succeeded (${diff.succeeded.length})</h2>
-                      ${renderPlainBuildTable(diff.succeeded, attemptCountsByBuild, true)}
-                    </section>
-                  `
-                : null
-            }
-            ${
-              diff.cached.length > 0
-                ? html`
-                    <details class="disclosure section">
-                      <summary>Cached (${diff.cached.length})</summary>
-                      ${renderPlainBuildTable(diff.cached, attemptCountsByBuild, true)}
-                    </details>
-                  `
-                : null
-            }
-          `
+        : visibleCount === 0
+          ? html`<p class="muted">No builds match the active filters.</p>`
+          : html`
+              ${
+                filteredNewlyFailing.length > 0
+                  ? html`
+                      <section class="section" aria-labelledby="newly-failing-heading">
+                        <h2 id="newly-failing-heading">
+                          Newly failing (${filteredNewlyFailing.length})
+                        </h2>
+                        ${renderDiffBuildTable(filteredNewlyFailing, attemptCountsByBuild)}
+                      </section>
+                    `
+                  : null
+              }
+              ${
+                filteredStillFailing.length > 0
+                  ? html`
+                      <section class="section" aria-labelledby="still-failing-heading">
+                        <h2 id="still-failing-heading">
+                          Still failing (${filteredStillFailing.length})
+                        </h2>
+                        ${renderDiffBuildTable(filteredStillFailing, attemptCountsByBuild)}
+                      </section>
+                    `
+                  : null
+              }
+              ${
+                filteredNewlySucceeding.length > 0
+                  ? html`
+                      <section class="section" aria-labelledby="newly-succeeding-heading">
+                        <h2 id="newly-succeeding-heading">
+                          Newly succeeding (${filteredNewlySucceeding.length})
+                        </h2>
+                        ${renderDiffBuildTable(filteredNewlySucceeding, attemptCountsByBuild)}
+                      </section>
+                    `
+                  : null
+              }
+              ${
+                filteredRunningQueued.length > 0
+                  ? html`
+                      <section class="section" aria-labelledby="in-progress-heading">
+                        <h2 id="in-progress-heading">
+                          Running and queued (${filteredRunningQueued.length})
+                        </h2>
+                        ${renderPlainBuildTable(filteredRunningQueued, attemptCountsByBuild, true)}
+                      </section>
+                    `
+                  : null
+              }
+              ${
+                filteredBlocked.length > 0
+                  ? html`
+                      <section class="section" aria-labelledby="blocked-heading">
+                        <h2 id="blocked-heading">Blocked (${filteredBlocked.length})</h2>
+                        ${renderPlainBuildTable(filteredBlocked, attemptCountsByBuild, true)}
+                      </section>
+                    `
+                  : null
+              }
+              ${
+                filteredAdded.length > 0
+                  ? html`
+                      <section class="section" aria-labelledby="added-heading">
+                        <h2 id="added-heading">
+                          Added since previous evaluation (${filteredAdded.length})
+                        </h2>
+                        ${renderPlainBuildTable(filteredAdded, attemptCountsByBuild, true)}
+                      </section>
+                    `
+                  : null
+              }
+              ${
+                filteredRemoved.length > 0
+                  ? html`
+                      <section class="section" aria-labelledby="removed-heading">
+                        <h2 id="removed-heading">
+                          Removed since previous evaluation (${filteredRemoved.length})
+                        </h2>
+                        ${renderPlainBuildTable(filteredRemoved, attemptCountsByBuild, false)}
+                      </section>
+                    `
+                  : null
+              }
+              ${
+                filteredFirstEvalFailing.length > 0
+                  ? html`
+                      <section class="section" aria-labelledby="failing-heading">
+                        <h2 id="failing-heading">Failing</h2>
+                        ${renderPlainBuildTable(filteredFirstEvalFailing, attemptCountsByBuild, true)}
+                      </section>
+                    `
+                  : null
+              }
+              ${
+                filteredSucceeded.length > 0
+                  ? html`
+                      <section class="section" aria-labelledby="succeeded-heading">
+                        <h2 id="succeeded-heading">Succeeded (${filteredSucceeded.length})</h2>
+                        ${renderPlainBuildTable(filteredSucceeded, attemptCountsByBuild, true)}
+                      </section>
+                    `
+                  : null
+              }
+              ${
+                filteredCached.length > 0
+                  ? html`
+                      <details class="disclosure section" ${filterActive ? rawHtml("open") : null}>
+                        <summary>Cached (${filteredCached.length})</summary>
+                        ${renderPlainBuildTable(filteredCached, attemptCountsByBuild, true)}
+                      </details>
+                    `
+                  : null
+              }
+            `
     }
   `;
 
@@ -1128,7 +1698,8 @@ export function renderEvaluationView(
     instanceName: config.instanceName,
     cssPath: config.cssPath,
     breadcrumbs,
-    alternateJsonUrl: `${evalHref(evaluation.id)}?format=json`,
+    alternateJsonUrl: `${pageHref}?format=json`,
+    autoRefreshSec,
     body,
   });
 }
@@ -1177,8 +1748,19 @@ function renderAttemptTimelineItem(attempt: Attempt, isFallback: boolean): SafeH
 }
 
 export function renderBuildView(config: ViewConfig, detail: BuildDetail): string {
-  const { build, evaluation, project, jobset, attempts, resourceLedger, logChunks, logsTruncated } =
-    detail;
+  const {
+    build,
+    evaluation,
+    project,
+    jobset,
+    attempts,
+    resourceLedger,
+    logChunks,
+    logsTruncated,
+    logsExpanded,
+  } = detail;
+  const pageHref = buildHref(build.id);
+  const autoRefreshSec = !logsExpanded && isNonTerminalBuildStatus(build.status) ? 5 : undefined;
   const breadcrumbs: BreadcrumbItem[] = [
     { label: "Dashboard", href: "/" },
     { label: project.slug, href: projectHref(project.slug) },
@@ -1197,6 +1779,15 @@ export function renderBuildView(config: ViewConfig, detail: BuildDetail): string
       </tr>
     `,
   );
+
+  const reproCommands: string[] = [];
+  if (evaluation.flakeRef) {
+    reproCommands.push(`nix build ${shellQuoteSingle(`${evaluation.flakeRef}#${build.attrPath}`)}`);
+  }
+  reproCommands.push(`nix build ${shellQuoteSingle(`${build.drvPath}^*`)}`);
+  for (const output of build.outputs) {
+    reproCommands.push(`nix path-info -rsSh ${shellQuoteSingle(output.outPath)}`);
+  }
 
   const attemptTimelineItems = attempts.map((attempt, index) => {
     const previous = index > 0 ? attempts[index - 1] : undefined;
@@ -1229,6 +1820,7 @@ export function renderBuildView(config: ViewConfig, detail: BuildDetail): string
             ? html`<span class="badge badge-warn">Sandboxed</span>`
             : null
         }
+        ${autoRefreshSec !== undefined ? html`<span class="muted">Auto-refreshing every ${autoRefreshSec}s</span>` : null}
       </div>
       <dl class="meta-list">
         <div class="meta-item">
@@ -1253,7 +1845,7 @@ export function renderBuildView(config: ViewConfig, detail: BuildDetail): string
             ${formatDuration(attempts[0]?.startedAt ?? build.createdAt, build.finishedAt)}
           </dd>
         </div>
-        <div class="meta-item">
+        <div class="meta-item meta-item-wide">
           <dt>Derivation path</dt>
           <dd class="mono">${build.drvPath}</dd>
         </div>
@@ -1299,7 +1891,15 @@ export function renderBuildView(config: ViewConfig, detail: BuildDetail): string
     }
 
     <section class="section" aria-labelledby="outputs-heading">
-      <h2 id="outputs-heading">Outputs</h2>
+      <div class="section-header">
+        <h2 id="outputs-heading">Outputs &amp; Reproduction</h2>
+        <a
+          class="button-link button-link-sm"
+          href="${jobHref(project.slug, jobset.name, build.attrPath, build.system)}"
+          >Job history</a
+        >
+      </div>
+      <pre class="code-block"><code>${reproCommands.join("\n")}</code></pre>
       ${
         build.outputs.length === 0
           ? html`<p class="muted">No outputs recorded for this build.</p>`
@@ -1366,7 +1966,24 @@ export function renderBuildView(config: ViewConfig, detail: BuildDetail): string
     <section class="section" aria-labelledby="logs-heading">
       <div class="section-header">
         <h2 id="logs-heading">Build logs</h2>
-        ${logsTruncated ? html`<span class="muted">Showing first ${logChunks.length} chunks</span>` : null}
+        <div class="quick-links">
+          ${
+            logsTruncated && !logsExpanded
+              ? html`<span class="muted">Showing first ${logChunks.length} chunks</span>
+                  <a class="button-link button-link-sm" href="${pageHref}?logs=all"
+                    >Show all logs</a
+                  >`
+              : logsTruncated && logsExpanded
+                ? html`<span class="muted"
+                    >Showing first ${logChunks.length} chunks (limit reached; open raw log for full
+                    output)</span
+                  >`
+                : logsExpanded
+                  ? html`<span class="muted">Showing all ${logChunks.length} chunks</span>`
+                  : null
+          }
+          <a class="button-link button-link-sm" href="${pageHref}/log/raw">Raw log</a>
+        </div>
       </div>
       ${
         logChunks.length === 0
@@ -1381,7 +1998,206 @@ export function renderBuildView(config: ViewConfig, detail: BuildDetail): string
     instanceName: config.instanceName,
     cssPath: config.cssPath,
     breadcrumbs,
-    alternateJsonUrl: `${buildHref(build.id)}?format=json`,
+    alternateJsonUrl: `${pageHref}?format=json`,
+    autoRefreshSec,
+    body,
+  });
+}
+
+export function renderJobHistoryView(
+  config: ViewConfig,
+  project: Project,
+  jobset: Jobset,
+  jobAttrPath: string,
+  selectedSystem: string | undefined,
+  detail: JobHistoryDetail,
+): string {
+  const baseHref = jobHref(project.slug, jobset.name, jobAttrPath);
+  const currentHref = jobHref(project.slug, jobset.name, jobAttrPath, selectedSystem);
+  const shieldHref = selectedSystem
+    ? `${baseHref}/shield?system=${encodeURIComponent(selectedSystem)}`
+    : `${baseHref}/shield`;
+  const latestHref = selectedSystem
+    ? `${baseHref}/latest?system=${encodeURIComponent(selectedSystem)}`
+    : `${baseHref}/latest`;
+  const latestFinishedHref = selectedSystem
+    ? `${baseHref}/latest-finished?system=${encodeURIComponent(selectedSystem)}`
+    : `${baseHref}/latest-finished`;
+
+  const breadcrumbs: BreadcrumbItem[] = [
+    { label: "Dashboard", href: "/" },
+    { label: project.slug, href: projectHref(project.slug) },
+    { label: jobset.name, href: jobsetHref(project.slug, jobset.name) },
+    { label: jobAttrPath },
+  ];
+
+  const latest = detail.latest;
+  const outputsSource = latest && latest.build.outputs.length > 0 ? latest : detail.latestFinished;
+  const reproRef = latest?.evaluation.flakeRef ?? jobset.flakeRef;
+  const reproCommand = reproRef
+    ? `nix build ${shellQuoteSingle(`${reproRef}#${jobAttrPath}`)}`
+    : latest
+      ? `nix build ${shellQuoteSingle(`${latest.build.drvPath}^*`)}`
+      : null;
+
+  const historyRows = detail.history.map(
+    (entry) => html`
+      <tr>
+        <td class="cell-nowrap">
+          <a class="mono" href="${evalHref(entry.evaluation.id)}"
+            >${shortId(entry.evaluation.id)}</a
+          >
+        </td>
+        <td class="cell-nowrap mono">
+          ${shortCommit(entry.evaluation.commitSha)} #${entry.evaluation.runSeq}
+        </td>
+        <td class="cell-nowrap mono">${entry.build.system}</td>
+        <td class="cell-nowrap">
+          <a class="mono" href="${buildHref(entry.build.id)}">${shortId(entry.build.id)}</a>
+        </td>
+        <td class="cell-nowrap">${renderBuildStatusBadge(entry.build.status)}</td>
+        <td class="cell-nowrap">${entry.build.isCached ? "Yes" : "No"}</td>
+        <td class="cell-num">${entry.attempts.length}</td>
+        <td class="cell-nowrap mono muted">${formatTimestamp(entry.build.createdAt)}</td>
+        <td class="cell-nowrap mono muted">
+          ${formatDuration(entry.attempts[0]?.startedAt ?? entry.build.createdAt, entry.build.finishedAt)}
+        </td>
+      </tr>
+    `,
+  );
+
+  const outputRows = (outputsSource?.build.outputs ?? []).map(
+    (output) => html`
+      <tr>
+        <td class="cell-nowrap mono">${output.name}</td>
+        <td class="cell-path">${output.outPath}</td>
+        <td class="cell-path muted">${output.narHash ?? "-"}</td>
+        <td class="cell-num">${formatBytes(output.narSize)}</td>
+      </tr>
+    `,
+  );
+
+  const body = html`
+    <div class="page-header">
+      <div class="page-title-row">
+        <h1 class="mono">${jobAttrPath}</h1>
+        ${latest ? renderBuildStatusBadge(latest.build.status) : html`<span class="badge badge-neutral">Unknown</span>`}
+      </div>
+      ${
+        detail.availableSystems.length > 1
+          ? html`
+              <nav class="pill-group" aria-label="Filter by system">
+                <a
+                  class="pill"
+                  href="${baseHref}"
+                  aria-current="${selectedSystem === undefined ? "page" : "false"}"
+                  >All systems</a
+                >
+                ${joinHtml(
+                  detail.availableSystems.map(
+                    (sys) => html`
+                      <a
+                        class="pill mono"
+                        href="${jobHref(project.slug, jobset.name, jobAttrPath, sys)}"
+                        aria-current="${selectedSystem === sys ? "page" : "false"}"
+                        >${sys}</a
+                      >
+                    `,
+                  ),
+                )}
+              </nav>
+            `
+          : null
+      }
+      <div class="quick-links">
+        <a class="button-link button-link-sm" href="${latestHref}">Latest build</a>
+        <a class="button-link button-link-sm" href="${latestFinishedHref}">Latest finished</a>
+        ${
+          latest
+            ? html`<a
+                class="button-link button-link-sm"
+                href="${buildHref(latest.build.id)}/log/raw"
+                >Raw log</a
+              >`
+            : null
+        }
+        <a class="button-link button-link-sm" href="${shieldHref}">Badge SVG</a>
+        <img class="badge-preview" src="${shieldHref}" alt="${jobAttrPath} status badge" />
+      </div>
+    </div>
+
+    ${
+      reproCommand
+        ? html`
+            <section class="section" aria-labelledby="job-repro-heading">
+              <h2 id="job-repro-heading">Reproduction</h2>
+              <pre class="code-block"><code>${reproCommand}</code></pre>
+            </section>
+          `
+        : null
+    }
+    ${
+      outputsSource && outputsSource.build.outputs.length > 0
+        ? html`
+            <section class="section" aria-labelledby="job-outputs-heading">
+              <h2 id="job-outputs-heading">Latest outputs</h2>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Store path</th>
+                      <th>NAR hash</th>
+                      <th>NAR size</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${joinHtml(outputRows)}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          `
+        : null
+    }
+
+    <section class="section" aria-labelledby="job-history-heading">
+      <h2 id="job-history-heading">Build history</h2>
+      ${
+        detail.history.length === 0
+          ? html`<p class="muted">No builds match the selected system.</p>`
+          : html`
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Eval</th>
+                      <th>Commit</th>
+                      <th>System</th>
+                      <th>Build</th>
+                      <th>Status</th>
+                      <th>Cached</th>
+                      <th>Attempts</th>
+                      <th>Started</th>
+                      <th>Duration</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${joinHtml(historyRows)}
+                  </tbody>
+                </table>
+              </div>
+            `
+      }
+    </section>
+  `;
+
+  return renderLayout({
+    title: `${jobAttrPath} — ${project.slug}/${jobset.name}`,
+    instanceName: config.instanceName,
+    cssPath: config.cssPath,
+    breadcrumbs,
+    alternateJsonUrl: selectedSystem ? `${currentHref}&format=json` : `${currentHref}?format=json`,
     body,
   });
 }

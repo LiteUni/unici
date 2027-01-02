@@ -32,6 +32,7 @@ export interface CnbProviderConfig {
   workerCommand?: string;
   trustTier?: readonly TrustTier[];
   capabilities?: ProviderCapabilities;
+  allowedProjects?: readonly string[];
   baseUrl?: string;
   allowInsecureLocalhost?: boolean;
   fetchImpl?: typeof fetch;
@@ -77,6 +78,13 @@ export function buildCnbInlineYaml(
     "      env:",
     `        UNICI_SERVER_URL: ${JSON.stringify(workerEnv.UNICI_SERVER_URL)}`,
     `        UNICI_ATTEMPT_ID: ${JSON.stringify(workerEnv.UNICI_ATTEMPT_ID)}`,
+    `        UNICI_PROJECT_SLUG: ${JSON.stringify(workerEnv.UNICI_PROJECT_SLUG)}`,
+    ...(workerEnv.UNICI_COMMIT_SHA
+      ? [`        UNICI_COMMIT_SHA: ${JSON.stringify(workerEnv.UNICI_COMMIT_SHA)}`]
+      : []),
+    ...(workerEnv.UNICI_GIT_REF
+      ? [`        UNICI_GIT_REF: ${JSON.stringify(workerEnv.UNICI_GIT_REF)}`]
+      : []),
     "      stages:",
     "        - name: run-attempt",
     `          script: ${JSON.stringify(command)}`,
@@ -111,6 +119,9 @@ export function createCnbProvider(config: CnbProviderConfig): ComputeProvider {
     kind: "cnb",
     capabilities,
     trustTier,
+    ...(config.allowedProjects && config.allowedProjects.length > 0
+      ? { allowedProjects: config.allowedProjects }
+      : {}),
 
     async dispatch(request: ProviderDispatchRequest): Promise<ProviderDispatchResult> {
       const branch = request.gitRef?.startsWith("refs/heads/")
@@ -119,9 +130,11 @@ export function createCnbProvider(config: CnbProviderConfig): ComputeProvider {
       const { event, yaml, cpus } = buildCnbInlineYaml(request, config);
       const response = await fetchImpl(`${baseUrl}/${projectSlug}/-/build/start`, {
         method: "POST",
+        redirect: "manual",
         headers,
         body: JSON.stringify({
           branch,
+          ...(request.commitSha ? { sha: request.commitSha } : {}),
           event,
           config: yaml,
           env: buildWorkerEnv(request),
@@ -152,6 +165,7 @@ export function createCnbProvider(config: CnbProviderConfig): ComputeProvider {
       const sn = assertSafePathSegment(externalRunId, "cnb build sn");
       const response = await fetchImpl(`${baseUrl}/${projectSlug}/-/build/stop/${sn}`, {
         method: "POST",
+        redirect: "manual",
         headers,
         body: JSON.stringify({ sn: externalRunId }),
       });

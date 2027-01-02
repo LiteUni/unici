@@ -1,13 +1,18 @@
 import { Hono } from "hono";
 import * as v from "valibot";
+import { toHydraNumericId } from "../../shared/hydra-id.ts";
 import { classifyNixFailure } from "../../shared/nix-log.ts";
 import {
   attemptCompleteRequestSchema,
+  attemptEventsRequestSchema,
+  attemptExpandPlanRequestSchema,
   attemptHeartbeatRequestSchema,
   claimAttemptRequestSchema,
   failureKindSchema,
   ingestCompleteRequestSchema,
+  ingestEventItemSchema,
   ingestEventsRequestSchema,
+  ingestPlanOutputSchema,
   ingestPlanRequestSchema,
   terminalBuildStatuses,
   type Build,
@@ -36,11 +41,13 @@ import {
   listEvalBindings,
   onBuildTerminal,
   recordAttemptHeartbeat,
+  setEvaluationFlakeLock,
   upsertBuildPlan,
   upsertJobset,
 } from "../db/repository.ts";
+import type { GitHubAppTokenProvider } from "../facades/github-checks.ts";
 import { readBoundedJsonBody } from "../http/body.ts";
-import { resolveGitHubProject } from "./github-projects.ts";
+import { confirmGitHubRepoMetadata, resolveGitHubProject } from "./github-projects.ts";
 import type { ComputeProvider } from "../providers/provider.ts";
 import {
   computeResourceRequirements,
@@ -86,6 +93,17 @@ const extendedAttemptCompleteSchema = v.object({
   memoryMbUsed: v.optional(v.number()),
   diskGbUsed: v.optional(v.number()),
   durationSec: v.optional(v.number()),
+  unfinishedDrvPaths: v.optional(v.array(v.string())),
+});
+
+const extendedAttemptEventItemSchema = v.object({
+  ...ingestEventItemSchema.entries,
+  outputs: v.optional(v.array(ingestPlanOutputSchema)),
+});
+
+const extendedAttemptEventsRequestSchema = v.object({
+  ...attemptEventsRequestSchema.entries,
+  events: v.pipe(v.array(extendedAttemptEventItemSchema), v.maxLength(100)),
 });
 
 export interface GithubIngestDeps {
@@ -93,6 +111,10 @@ export interface GithubIngestDeps {
   config: LoadedConfig;
   caches?: readonly BinaryCache[];
   providers?: readonly ComputeProvider[];
+  githubAppTokens?: GitHubAppTokenProvider;
+  githubInstallationId?: string;
+  githubApiBaseUrl?: string;
+  allowInsecureLocalhost?: boolean;
   oidcJwksUrl?: string;
   fetchImpl?: typeof fetch;
   maxAttempts?: number;
@@ -129,6 +151,8 @@ interface EvaluationRow {
   run_seq: number;
   git_ref: string | null;
   flake_ref: string | null;
+  flake_lock: string | null;
+  hydra_id: number | null;
   status: Evaluation["status"];
   trust_tier: TrustTier;
   eval_error: string | null;
@@ -248,6 +272,8 @@ function mapEvaluationRow(row: EvaluationRow): Evaluation {
     runSeq: row.run_seq,
     gitRef: row.git_ref,
     flakeRef: row.flake_ref,
+    flakeLock: row.flake_lock,
+    hydraId: row.hydra_id,
     status: row.status,
     trustTier: row.trust_tier,
     evalError: row.eval_error,
@@ -366,12 +392,26 @@ async function authorizeGithubOidc(
           : `repository ${repo} is not allowlisted`,
     };
   }
+  let project = resolved.project;
+  // Confirm GitHub default_branch before deriveOidcTrustTier runs so master repos are not treated as sandboxed
+  if (resolved.autoCreated || project.defaultBranchConfirmed !== true) {
+    project = await confirmGitHubRepoMetadata({
+      db: deps.db,
+      project,
+      repoFullName: repo,
+      githubAppTokens: deps.githubAppTokens,
+      installationId: deps.githubInstallationId ?? deps.config.githubApp?.installationId ?? null,
+      apiBaseUrl: deps.githubApiBaseUrl,
+      allowInsecureLocalhost: deps.allowInsecureLocalhost,
+      fetchImpl: deps.fetchImpl,
+    });
+  }
   return {
     ok: true,
     claims,
     repo,
     oidcBinding: { repositoryId, runId, runAttempt, sha, ref },
-    project: resolved.project,
+    project,
   };
 }
 
@@ -390,6 +430,11 @@ async function resolveValidAttemptId(
   return attemptRow ? attemptRow.id : null;
 }
 
+interface LogQuotaTracker {
+  evalBytes: number | null;
+  buildBytes: Map<string, number>;
+}
+
 async function emitLogChunks(params: {
   deps: GithubIngestDeps;
   buildId: string;
@@ -398,12 +443,30 @@ async function emitLogChunks(params: {
   stream: "stdout" | "stderr" | "system";
   chunk: string;
   timestamp: number;
+  workflow?: string;
+  quota?: LogQuotaTracker;
 }): Promise<number> {
   const totalBytes = textEncoder.encode(params.chunk).byteLength;
-  const [buildBytes, evalBytes] = await Promise.all([
-    getBuildLogBytes(params.deps.db, params.buildId),
-    getEvaluationLogBytes(params.deps.db, params.evaluationId),
-  ]);
+  let buildBytes: number;
+  let evalBytes: number;
+  if (params.quota) {
+    const cachedBuildBytes = params.quota.buildBytes.get(params.buildId);
+    const [fetchedBuildBytes, fetchedEvalBytes] = await Promise.all([
+      cachedBuildBytes !== undefined
+        ? Promise.resolve(cachedBuildBytes)
+        : getBuildLogBytes(params.deps.db, params.buildId),
+      params.quota.evalBytes !== null
+        ? Promise.resolve(params.quota.evalBytes)
+        : getEvaluationLogBytes(params.deps.db, params.evaluationId),
+    ]);
+    buildBytes = fetchedBuildBytes;
+    evalBytes = fetchedEvalBytes;
+  } else {
+    [buildBytes, evalBytes] = await Promise.all([
+      getBuildLogBytes(params.deps.db, params.buildId),
+      getEvaluationLogBytes(params.deps.db, params.evaluationId),
+    ]);
+  }
   if (buildBytes + totalBytes > maxBuildLogBytes) {
     throw new LogQuotaExceededError(`build log quota exceeded (${maxBuildLogBytes} bytes)`);
   }
@@ -422,12 +485,17 @@ async function emitLogChunks(params: {
       payload: slice,
     })),
   );
+  if (params.quota) {
+    params.quota.buildBytes.set(params.buildId, buildBytes + totalBytes);
+    params.quota.evalBytes = evalBytes + totalBytes;
+  }
   const frames: SpindleLogFrame[] = slices.map((slice, index) => ({
     type: "data",
     cursor: chunkIds[index] ?? 0,
     stream: params.stream,
     chunk: slice,
     timestamp: params.timestamp,
+    ...(params.workflow !== undefined ? { workflow: params.workflow } : {}),
   }));
   if (params.deps.onLogFrames) {
     await params.deps.onLogFrames(params.evaluationId, frames);
@@ -791,13 +859,13 @@ async function resolveOidcPlanEvaluation(params: {
        )`;
     const insertSql = `INSERT OR IGNORE INTO evaluations (
          id, project_id, jobset_id, commit_sha, run_seq, git_ref, flake_ref,
-         status, trust_tier, started_at, created_at,
+         hydra_id, status, trust_tier, started_at, created_at,
          oidc_repository_id, oidc_run_id, oidc_run_attempt, oidc_sha, oidc_ref
        )
        SELECT
          ?, ?, ?, ?,
          COALESCE((SELECT MAX(run_seq) FROM evaluations WHERE project_id = ? AND commit_sha = ?), 0) + 1,
-         ?, ?, 'pending', ?, ?, ?,
+         ?, ?, ?, 'pending', ?, ?, ?,
          ?, ?, ?, ?, ?${notExistsClause}`;
     const baseParams = [
       id,
@@ -808,6 +876,7 @@ async function resolveOidcPlanEvaluation(params: {
       oidcBinding.sha,
       gitRef,
       flakeRef,
+      toHydraNumericId(id),
       trustTier,
       now,
       now,
@@ -892,6 +961,9 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
       retry: body.retry,
       oidcBinding: auth.oidcBinding,
     });
+    if (typeof body.flakeLock === "string" && body.flakeLock.length > 0) {
+      await setEvaluationFlakeLock(deps.db, evaluation.id, body.flakeLock);
+    }
     const githubBinding = body.binding?.platform === "github" ? body.binding : undefined;
     // Derive repository, installation, run, and commit bindings strictly from verified OIDC claims
     await addEvalBinding(deps.db, {
@@ -960,11 +1032,55 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
     const existingBuilds = await listBuildsForEvaluation(deps.db, evaluation.id);
     const buildById = new Map(existingBuilds.map((b) => [b.id, b]));
     const buildByDrv = new Map(existingBuilds.map((b) => [b.drvPath, b]));
+    const validAttemptCache = new Map<string, string | null>();
+    const lookupValidAttemptId = async (
+      attemptId: string | undefined,
+      buildId: string,
+    ): Promise<string | null> => {
+      if (!attemptId) {
+        return null;
+      }
+      const cacheKey = `${attemptId}\0${buildId}`;
+      if (validAttemptCache.has(cacheKey)) {
+        return validAttemptCache.get(cacheKey) ?? null;
+      }
+      const resolved = await resolveValidAttemptId(deps.db, attemptId, buildId);
+      validAttemptCache.set(cacheKey, resolved);
+      return resolved;
+    };
+    // Validate attempt ownership across the whole batch before mutating any rows
+    for (const event of parsed.output.events) {
+      if (!event.status) {
+        continue;
+      }
+      const targetBuild = event.buildId
+        ? buildById.get(event.buildId)
+        : event.drvPath
+          ? buildByDrv.get(event.drvPath)
+          : undefined;
+      if (!targetBuild || targetBuild.currentAttemptId === null) {
+        continue;
+      }
+      const validAttemptId = await lookupValidAttemptId(event.attemptId, targetBuild.id);
+      if (validAttemptId !== targetBuild.currentAttemptId) {
+        return c.json({ error: "status event does not match current active attempt" }, 403);
+      }
+    }
     let appendedChunks = 0;
     let updatedBuilds = 0;
     let evalEventsRecorded = 0;
     const unblockedBuildIds = new Set<string>();
     const dependencyFailedBuildIds = new Set<string>();
+    const quota: LogQuotaTracker = { evalBytes: null, buildBytes: new Map<string, number>() };
+    const pendingTerminal: Array<{
+      buildId: string;
+      status: BuildStatus;
+      finishedAt: number;
+      validAttemptId: string | null;
+      failureKind: FailureKind | null;
+      failureMessage: string | null;
+      exitCode: number | null;
+    }> = [];
 
     try {
       for (const event of parsed.output.events) {
@@ -985,11 +1101,7 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
           if (event.chunk && event.chunk.length > 0) {
             const singleBuild = existingBuilds.length === 1 ? existingBuilds[0] : undefined;
             if (singleBuild) {
-              const validAttemptId = await resolveValidAttemptId(
-                deps.db,
-                event.attemptId,
-                singleBuild.id,
-              );
+              const validAttemptId = await lookupValidAttemptId(event.attemptId, singleBuild.id);
               await emitLogChunks({
                 deps,
                 buildId: singleBuild.id,
@@ -998,6 +1110,7 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
                 stream: event.stream,
                 chunk: event.chunk,
                 timestamp,
+                quota,
               });
               appendedChunks += 1;
             } else if (deps.onLogFrame) {
@@ -1020,16 +1133,7 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
           }
           continue;
         }
-        const validAttemptId = await resolveValidAttemptId(
-          deps.db,
-          event.attemptId,
-          targetBuild.id,
-        );
-        if (event.status && targetBuild.currentAttemptId !== null) {
-          if (validAttemptId !== targetBuild.currentAttemptId) {
-            return c.json({ error: "status event does not match current active attempt" }, 403);
-          }
-        }
+        const validAttemptId = await lookupValidAttemptId(event.attemptId, targetBuild.id);
         if (validAttemptId) {
           await recordAttemptHeartbeat(deps.db, { attemptId: validAttemptId, timestamp });
         }
@@ -1042,44 +1146,20 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
             stream: event.stream,
             chunk: event.chunk,
             timestamp,
+            quota,
           });
           appendedChunks += 1;
         }
         if (event.status) {
           if (terminalStatusSet.has(event.status)) {
-            const dag = await onBuildTerminal(deps.db, {
+            pendingTerminal.push({
               buildId: targetBuild.id,
               status: event.status,
               finishedAt: timestamp,
-            });
-            for (const id of dag.unblockedBuildIds) {
-              unblockedBuildIds.add(id);
-            }
-            for (const id of dag.dependencyFailedBuildIds) {
-              dependencyFailedBuildIds.add(id);
-            }
-            if (validAttemptId) {
-              const attemptStatus =
-                event.status === "succeeded" || event.status === "cached"
-                  ? "succeeded"
-                  : event.status === "cancelled"
-                    ? "cancelled"
-                    : event.status === "aborted_infra"
-                      ? "infra_error"
-                      : "build_error";
-              await completeAttempt(deps.db, {
-                attemptId: validAttemptId,
-                status: attemptStatus,
-                failureKind: event.failureKind ?? null,
-                failureMessage: event.failureMessage ?? null,
-                exitCode: event.exitCode ?? null,
-                finishedAt: timestamp,
-              });
-            }
-            await deps.onBuildTerminal?.({
-              buildId: targetBuild.id,
-              status: event.status,
-              ...dag,
+              validAttemptId,
+              failureKind: event.failureKind ?? null,
+              failureMessage: event.failureMessage ?? null,
+              exitCode: event.exitCode ?? null,
             });
           } else {
             await deps.db.run("UPDATE builds SET status = ?, updated_at = ? WHERE id = ?", [
@@ -1089,6 +1169,60 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
             ]);
           }
           updatedBuilds += 1;
+        }
+      }
+
+      if (pendingTerminal.length > 0) {
+        // Persist all terminal transitions first so DAG propagation runs once per batch
+        const lastTerminal = pendingTerminal[pendingTerminal.length - 1]!;
+        if (pendingTerminal.length > 1) {
+          await deps.db.batch(
+            pendingTerminal.slice(0, -1).map((entry) => ({
+              sql: `UPDATE builds
+                    SET status = ?, updated_at = ?, finished_at = ?
+                    WHERE id = ? AND status NOT IN ('cached', 'succeeded', 'failed_build', 'dependency_failed', 'aborted_infra', 'cancelled')`,
+              params: [entry.status, entry.finishedAt, entry.finishedAt, entry.buildId],
+            })),
+          );
+        }
+        const dag = await onBuildTerminal(deps.db, {
+          buildId: lastTerminal.buildId,
+          status: lastTerminal.status,
+          finishedAt: lastTerminal.finishedAt,
+        });
+        for (const id of dag.unblockedBuildIds) {
+          unblockedBuildIds.add(id);
+        }
+        for (const id of dag.dependencyFailedBuildIds) {
+          dependencyFailedBuildIds.add(id);
+        }
+        for (let i = 0; i < pendingTerminal.length; i += 1) {
+          const entry = pendingTerminal[i]!;
+          if (entry.validAttemptId) {
+            const attemptStatus =
+              entry.status === "succeeded" || entry.status === "cached"
+                ? "succeeded"
+                : entry.status === "cancelled"
+                  ? "cancelled"
+                  : entry.status === "aborted_infra"
+                    ? "infra_error"
+                    : "build_error";
+            await completeAttempt(deps.db, {
+              attemptId: entry.validAttemptId,
+              status: attemptStatus,
+              failureKind: entry.failureKind,
+              failureMessage: entry.failureMessage,
+              exitCode: entry.exitCode,
+              finishedAt: entry.finishedAt,
+            });
+          }
+          await deps.onBuildTerminal?.({
+            buildId: entry.buildId,
+            status: entry.status,
+            ...(i === pendingTerminal.length - 1
+              ? dag
+              : { unblockedBuildIds: [], dependencyFailedBuildIds: [] }),
+          });
         }
       }
     } catch (error) {
@@ -1209,7 +1343,12 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
       }
     }
 
-    if (body.buildId !== undefined || fallbackResult.dispatchedFallback) {
+    // Keep failed/cancelled terminal when completing without buildId even if builds remain queued/running
+    if (
+      body.buildId !== undefined ||
+      fallbackResult.dispatchedFallback ||
+      body.status === "succeeded"
+    ) {
       await reconcileEvaluationStatusFromBuilds({
         db: deps.db,
         evaluationId: evaluation.id,
@@ -1383,6 +1522,362 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
       ...(cacheAccess.writeCredentials.length > 0
         ? { writeCredentials: cacheAccess.writeCredentials }
         : {}),
+      commitSha: evaluation.commitSha,
+      gitRef: evaluation.gitRef,
+      flakeRef: evaluation.flakeRef,
+      repoUrl: project.repo_url,
+    });
+  });
+
+  app.post("/api/v1/attempts/expand-plan", async (c) => {
+    const claimSecret = deps.config.claimSecret;
+    if (!claimSecret) {
+      return c.json({ error: "claim token secret not configured" }, 503);
+    }
+    const bodyResult = await readBoundedJsonBody(c.req.raw, maxPlanBodyBytes);
+    if (!bodyResult.ok) {
+      return c.json({ error: bodyResult.error }, bodyResult.status);
+    }
+    const parsed = v.safeParse(attemptExpandPlanRequestSchema, bodyResult.value);
+    if (!parsed.success) {
+      return c.json({ error: parsed.issues[0]?.message ?? "invalid expand-plan payload" }, 400);
+    }
+    const body = parsed.output;
+    const verified = await verifyClaimToken({ token: body.token, secret: claimSecret });
+    if (!verified.valid) {
+      return c.json({ error: `invalid claim token: ${verified.reason}` }, 401);
+    }
+    const attemptRow = await deps.db.first<AttemptLookupRow>(
+      "SELECT id, build_id, attempt_no, provider_id, runner_name, external_run_id, status FROM attempts WHERE id = ?",
+      [verified.payload.attemptId],
+    );
+    if (!attemptRow) {
+      return c.json({ error: "attempt not found" }, 404);
+    }
+    if (attemptRow.status !== "running") {
+      return c.json({ error: `attempt is not running (${attemptRow.status})` }, 409);
+    }
+    const build = await getBuildById(deps.db, attemptRow.build_id);
+    if (!build) {
+      return c.json({ error: "build not found" }, 404);
+    }
+    if (build.currentAttemptId !== attemptRow.id || build.status !== "running") {
+      return c.json({ error: "attempt is no longer active for this build" }, 409);
+    }
+    const evaluation = await getEvaluationById(deps.db, build.evaluationId);
+    if (!evaluation) {
+      return c.json({ error: "evaluation not found" }, 404);
+    }
+    if (typeof body.flakeLock === "string" && body.flakeLock.length > 0 && !evaluation.flakeLock) {
+      await setEvaluationFlakeLock(deps.db, evaluation.id, body.flakeLock);
+    }
+
+    const expandedBuilds =
+      body.builds.length > 0
+        ? await upsertBuildPlan(deps.db, {
+            evaluationId: evaluation.id,
+            projectId: build.projectId,
+            jobsetId: build.jobsetId,
+            trustTier: evaluation.trustTier,
+            builds: body.builds,
+          })
+        : await listBuildsForEvaluation(deps.db, evaluation.id);
+
+    let activeBuildId = build.id;
+    const isSyntheticPlaceholder = build.drvPath.startsWith("fallback:gha:");
+    const submittedDrvPaths = new Set(body.builds.map((entry) => entry.drvPath));
+    const realBuilds = expandedBuilds.filter(
+      (entry) =>
+        submittedDrvPaths.has(entry.drvPath) &&
+        !entry.drvPath.startsWith("fallback:gha:") &&
+        entry.drvPath !== build.drvPath,
+    );
+    if (isSyntheticPlaceholder && realBuilds.length > 0) {
+      const targetBuild =
+        realBuilds.find(
+          (entry) =>
+            !entry.isCached && entry.status !== "cached" && entry.currentAttemptId === null,
+        ) ?? realBuilds.find((entry) => entry.currentAttemptId === null);
+      if (!targetBuild) {
+        return c.json({ error: "no unclaimed build available in expanded plan" }, 409);
+      }
+      activeBuildId = targetBuild.id;
+      const now = Date.now();
+      const [placeholderAttempts, targetMaxRow] = await Promise.all([
+        deps.db.all<{ id: string; attempt_no: number }>(
+          "SELECT id, attempt_no FROM attempts WHERE build_id = ? ORDER BY attempt_no DESC",
+          [build.id],
+        ),
+        deps.db.first<{ max_no: number }>(
+          "SELECT COALESCE(MAX(attempt_no), 0) AS max_no FROM attempts WHERE build_id = ?",
+          [targetBuild.id],
+        ),
+      ]);
+      const attemptOffset = Number(targetMaxRow?.max_no ?? 0);
+      const batchStatements: Array<{ sql: string; params: unknown[] }> = [];
+      // Shift attempt_no descending before re-pointing so UNIQUE(build_id, attempt_no) never collides
+      if (attemptOffset > 0) {
+        for (const row of placeholderAttempts) {
+          batchStatements.push({
+            sql: "UPDATE attempts SET attempt_no = ? WHERE id = ? AND build_id = ?",
+            params: [row.attempt_no + attemptOffset, row.id, build.id],
+          });
+        }
+      }
+      // Re-point all attempts, log_chunks, and pending GitHub check runs before deleting the placeholder
+      batchStatements.push(
+        {
+          sql: "UPDATE attempts SET build_id = ? WHERE build_id = ?",
+          params: [targetBuild.id, build.id],
+        },
+        {
+          sql: "UPDATE log_chunks SET build_id = ? WHERE build_id = ?",
+          params: [targetBuild.id, build.id],
+        },
+        {
+          sql: `UPDATE builds
+                SET current_attempt_id = ?,
+                    status = CASE WHEN status IN ('blocked', 'queued') THEN 'running' ELSE status END,
+                    updated_at = ?
+                WHERE id = ? AND (current_attempt_id IS NULL OR current_attempt_id = ?)`,
+          params: [attemptRow.id, now, targetBuild.id, attemptRow.id],
+        },
+        {
+          sql: `UPDATE OR IGNORE github_check_runs
+                SET external_id = ?, updated_at = ?
+                WHERE evaluation_id = ? AND external_id = ?`,
+          params: [targetBuild.id, now, evaluation.id, build.id],
+        },
+        {
+          sql: "DELETE FROM github_check_runs WHERE evaluation_id = ? AND external_id = ?",
+          params: [evaluation.id, build.id],
+        },
+        {
+          sql: `DELETE FROM builds
+                WHERE id = ?
+                  AND status = 'running'
+                  AND current_attempt_id = ?
+                  AND NOT EXISTS (SELECT 1 FROM attempts WHERE build_id = builds.id)
+                  AND NOT EXISTS (SELECT 1 FROM log_chunks WHERE build_id = builds.id)`,
+          params: [build.id, attemptRow.id],
+        },
+      );
+      await deps.db.batch(batchStatements as never);
+    }
+
+    const builds = await listBuildsForEvaluation(deps.db, evaluation.id);
+    const refreshedEval = (await getEvaluationById(deps.db, evaluation.id)) ?? evaluation;
+    await deps.onEvaluationUpdated?.({ evaluation: refreshedEval, builds });
+    return c.json({
+      ok: true,
+      evaluationId: refreshedEval.id,
+      activeBuildId,
+      builds,
+    });
+  });
+
+  app.post("/api/v1/attempts/events", async (c) => {
+    const claimSecret = deps.config.claimSecret;
+    if (!claimSecret) {
+      return c.json({ error: "claim token secret not configured" }, 503);
+    }
+    const bodyResult = await readBoundedJsonBody(c.req.raw, maxEventsBodyBytes);
+    if (!bodyResult.ok) {
+      return c.json({ error: bodyResult.error }, bodyResult.status);
+    }
+    const parsed = v.safeParse(extendedAttemptEventsRequestSchema, bodyResult.value);
+    if (!parsed.success) {
+      return c.json({ error: parsed.issues[0]?.message ?? "invalid attempt events payload" }, 400);
+    }
+    const verified = await verifyClaimToken({ token: parsed.output.token, secret: claimSecret });
+    if (!verified.valid) {
+      return c.json({ error: `invalid claim token: ${verified.reason}` }, 401);
+    }
+    const attemptRow = await deps.db.first<AttemptLookupRow>(
+      "SELECT id, build_id, attempt_no, provider_id, runner_name, external_run_id, status FROM attempts WHERE id = ?",
+      [verified.payload.attemptId],
+    );
+    if (!attemptRow) {
+      return c.json({ error: "attempt not found" }, 404);
+    }
+    if (attemptRow.status !== "dispatched" && attemptRow.status !== "running") {
+      return c.json({ error: `attempt is already ${attemptRow.status}` }, 409);
+    }
+    const attemptBuild = await getBuildById(deps.db, attemptRow.build_id);
+    if (!attemptBuild) {
+      return c.json({ error: "build not found" }, 404);
+    }
+    if (attemptBuild.currentAttemptId !== attemptRow.id) {
+      return c.json({ error: "attempt is no longer active for this build" }, 409);
+    }
+    const evaluation = await getEvaluationById(deps.db, attemptBuild.evaluationId);
+    if (!evaluation) {
+      return c.json({ error: "evaluation not found" }, 404);
+    }
+
+    const existingBuilds = await listBuildsForEvaluation(deps.db, evaluation.id);
+    const buildById = new Map(existingBuilds.map((b) => [b.id, b]));
+    const buildByDrv = new Map(existingBuilds.map((b) => [b.drvPath, b]));
+    for (const event of parsed.output.events) {
+      const targetBuild = event.buildId
+        ? buildById.get(event.buildId)
+        : event.drvPath
+          ? buildByDrv.get(event.drvPath)
+          : attemptBuild;
+      if (
+        targetBuild &&
+        targetBuild.currentAttemptId !== null &&
+        targetBuild.currentAttemptId !== attemptRow.id
+      ) {
+        return c.json({ error: "event does not match current active attempt" }, 403);
+      }
+    }
+
+    await recordAttemptHeartbeat(deps.db, { attemptId: attemptRow.id, timestamp: Date.now() });
+    let appendedChunks = 0;
+    let updatedBuilds = 0;
+    const changedBuildIds = new Set<string>();
+    const unblockedBuildIds = new Set<string>();
+    const dependencyFailedBuildIds = new Set<string>();
+    const quota: LogQuotaTracker = { evalBytes: null, buildBytes: new Map<string, number>() };
+    const pendingTerminal: Array<{
+      buildId: string;
+      status: BuildStatus;
+      finishedAt: number;
+    }> = [];
+
+    try {
+      for (const event of parsed.output.events) {
+        const timestamp = event.timestamp ?? Date.now();
+        const targetBuild = event.buildId
+          ? buildById.get(event.buildId)
+          : event.drvPath
+            ? buildByDrv.get(event.drvPath)
+            : attemptBuild;
+        if (!targetBuild) {
+          if (event.chunk && event.chunk.length > 0 && deps.onLogFrame) {
+            await deps.onLogFrame(evaluation.id, {
+              type: "data",
+              cursor: 0,
+              stream: event.stream,
+              chunk: event.chunk,
+              timestamp,
+            });
+          }
+          continue;
+        }
+        if (event.chunk && event.chunk.length > 0) {
+          await emitLogChunks({
+            deps,
+            buildId: targetBuild.id,
+            evaluationId: evaluation.id,
+            attemptId: attemptRow.id,
+            stream: event.stream,
+            chunk: event.chunk,
+            timestamp,
+            workflow: targetBuild.attrPath.replaceAll("/", ":"),
+            quota,
+          });
+          appendedChunks += 1;
+        }
+        if (event.outputs && event.outputs.length > 0) {
+          await deps.db.batch(
+            event.outputs.map((output) => ({
+              sql: `INSERT INTO build_outputs (id, build_id, name, out_path, nar_hash, nar_size)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(build_id, name) DO UPDATE SET
+                      out_path = excluded.out_path,
+                      nar_hash = COALESCE(excluded.nar_hash, build_outputs.nar_hash),
+                      nar_size = COALESCE(excluded.nar_size, build_outputs.nar_size)`,
+              params: [
+                crypto.randomUUID(),
+                targetBuild.id,
+                output.name,
+                output.outPath,
+                output.narHash ?? null,
+                output.narSize ?? null,
+              ],
+            })),
+          );
+        }
+        if (event.status) {
+          if (terminalStatusSet.has(event.status)) {
+            pendingTerminal.push({
+              buildId: targetBuild.id,
+              status: event.status,
+              finishedAt: timestamp,
+            });
+            changedBuildIds.add(targetBuild.id);
+          } else {
+            await deps.db.run("UPDATE builds SET status = ?, updated_at = ? WHERE id = ?", [
+              event.status,
+              timestamp,
+              targetBuild.id,
+            ]);
+            changedBuildIds.add(targetBuild.id);
+          }
+          updatedBuilds += 1;
+        }
+      }
+
+      if (pendingTerminal.length > 0) {
+        const lastTerminal = pendingTerminal[pendingTerminal.length - 1]!;
+        if (pendingTerminal.length > 1) {
+          await deps.db.batch(
+            pendingTerminal.slice(0, -1).map((entry) => ({
+              sql: `UPDATE builds
+                    SET status = ?, updated_at = ?, finished_at = ?
+                    WHERE id = ? AND status NOT IN ('cached', 'succeeded', 'failed_build', 'dependency_failed', 'aborted_infra', 'cancelled')`,
+              params: [entry.status, entry.finishedAt, entry.finishedAt, entry.buildId],
+            })),
+          );
+        }
+        const dag = await onBuildTerminal(deps.db, {
+          buildId: lastTerminal.buildId,
+          status: lastTerminal.status,
+          finishedAt: lastTerminal.finishedAt,
+        });
+        for (const id of dag.unblockedBuildIds) {
+          unblockedBuildIds.add(id);
+          changedBuildIds.add(id);
+        }
+        for (const id of dag.dependencyFailedBuildIds) {
+          dependencyFailedBuildIds.add(id);
+          changedBuildIds.add(id);
+        }
+        for (let i = 0; i < pendingTerminal.length; i += 1) {
+          const entry = pendingTerminal[i]!;
+          await deps.onBuildTerminal?.({
+            buildId: entry.buildId,
+            status: entry.status,
+            ...(i === pendingTerminal.length - 1
+              ? dag
+              : { unblockedBuildIds: [], dependencyFailedBuildIds: [] }),
+          });
+        }
+      }
+    } catch (error) {
+      if (error instanceof LogQuotaExceededError) {
+        return c.json({ error: error.message }, 413);
+      }
+      throw error;
+    }
+
+    if (changedBuildIds.size > 0 && deps.onEvaluationUpdated) {
+      const refreshedBuilds = await listBuildsForEvaluation(deps.db, evaluation.id);
+      await deps.onEvaluationUpdated({
+        evaluation,
+        builds: refreshedBuilds,
+        changedBuildIds: [...changedBuildIds],
+      });
+    }
+
+    return c.json({
+      ok: true,
+      appendedChunks,
+      updatedBuilds,
+      unblockedBuildIds: [...unblockedBuildIds],
+      dependencyFailedBuildIds: [...dependencyFailedBuildIds],
     });
   });
 
@@ -1635,6 +2130,45 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
       fallbackProviderId = finalized.fallbackProviderId;
       unblockedBuildIds = finalized.unblockedBuildIds;
       dependencyFailedBuildIds = finalized.dependencyFailedBuildIds;
+
+      // Retry or abort unfinished synthetic-fallback siblings so they are never stranded queued/running
+      if (body.unfinishedDrvPaths && body.unfinishedDrvPaths.length > 0) {
+        const evalBuilds = await listBuildsForEvaluation(deps.db, evaluation.id);
+        const siblingSet = new Set(body.unfinishedDrvPaths);
+        for (const sibling of evalBuilds) {
+          if (
+            sibling.id === build.id ||
+            !siblingSet.has(sibling.drvPath) ||
+            sibling.currentAttemptId !== null ||
+            terminalStatusSet.has(sibling.status)
+          ) {
+            continue;
+          }
+          if (dispatchedFallback) {
+            await finalizeBuildOrFallback({
+              deps,
+              build: sibling,
+              evaluation,
+              projectSlug: project.slug,
+              failureKind: failureKind ?? "dispatch_error",
+              finishedAt,
+            });
+          } else {
+            const siblingDag = await onBuildTerminal(deps.db, {
+              buildId: sibling.id,
+              status: "aborted_infra",
+              finishedAt,
+            });
+            await deps.onBuildTerminal?.({
+              buildId: sibling.id,
+              status: "aborted_infra",
+              ...siblingDag,
+            });
+            unblockedBuildIds.push(...siblingDag.unblockedBuildIds);
+            dependencyFailedBuildIds.push(...siblingDag.dependencyFailedBuildIds);
+          }
+        }
+      }
     }
 
     const builds = await listBuildsForEvaluation(deps.db, evaluation.id);
@@ -1653,6 +2187,12 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
       await deps.onLogFrame(evaluation.id, {
         type: "control",
         state: "eof",
+        outcome:
+          nextEvalStatus === "succeeded"
+            ? "success"
+            : nextEvalStatus === "cancelled"
+              ? "cancelled"
+              : "failure",
       });
     }
     const updatedEval = (await getEvaluationById(deps.db, evaluation.id)) ?? evaluation;

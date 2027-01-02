@@ -2,7 +2,12 @@ import { applyD1Migrations, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { createD1Database } from "../../src/server/db/d1.ts";
-import { getProjectBySlug, upsertProject } from "../../src/server/db/repository.ts";
+import {
+  getProjectBySlug,
+  listSpindleSecrets,
+  upsertProject,
+  upsertSpindleSecret,
+} from "../../src/server/db/repository.ts";
 
 interface TestWorkerEnv {
   DB: D1Database;
@@ -10,7 +15,7 @@ interface TestWorkerEnv {
 }
 
 describe("worker D1 migrations", () => {
-  it("applies 0001-0004 migrations including knot_did and indexes inside workerd", async () => {
+  it("applies 0001-0005 migrations including knot_did, repo_did, hydra_id, spindle_secrets, and indexes inside workerd", async () => {
     const workerEnv = env as unknown as TestWorkerEnv;
     await applyD1Migrations(workerEnv.DB, workerEnv.TEST_MIGRATIONS);
 
@@ -25,16 +30,43 @@ describe("worker D1 migrations", () => {
 
     expect(await getProjectBySlug(db, "acme/widgets")).toEqual(created);
     expect(created.knotDid).toBe("did:plc:knot123");
+    expect(created.repoDid).toBeNull();
+    expect(created.defaultBranchConfirmed).toBe(false);
+
+    const ciphertext = new Uint8Array([1, 2, 3, 4]);
+    const iv = new Uint8Array([9, 8, 7, 6]);
+    await upsertSpindleSecret(db, {
+      repoDid: "did:plc:repo123",
+      key: "API_TOKEN",
+      ciphertext,
+      iv,
+      createdBy: "did:plc:owner123",
+      createdAt: 1700000000000,
+    });
+    expect(await listSpindleSecrets(db, "did:plc:repo123")).toEqual([
+      {
+        repoDid: "did:plc:repo123",
+        key: "API_TOKEN",
+        ciphertext,
+        iv,
+        createdBy: "did:plc:owner123",
+        createdAt: 1700000000000,
+      },
+    ]);
 
     const indexes = await db.all<{ name: string }>(
-      "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_eval_bindings_github_pr', 'idx_evaluations_project_ref_created', 'idx_builds_jobset_attr', 'idx_evaluations_oidc_binding', 'idx_evaluations_unbound_commit') ORDER BY name ASC",
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_eval_bindings_github_pr', 'idx_evaluations_project_ref_created', 'idx_builds_jobset_attr', 'idx_evaluations_oidc_binding', 'idx_evaluations_unbound_commit', 'idx_projects_repo_did', 'idx_evaluations_hydra_id', 'idx_builds_hydra_id', 'idx_spindle_secrets_repo') ORDER BY name ASC",
     );
     expect(indexes.map((row) => row.name)).toEqual([
+      "idx_builds_hydra_id",
       "idx_builds_jobset_attr",
       "idx_eval_bindings_github_pr",
+      "idx_evaluations_hydra_id",
       "idx_evaluations_oidc_binding",
       "idx_evaluations_project_ref_created",
       "idx_evaluations_unbound_commit",
+      "idx_projects_repo_did",
+      "idx_spindle_secrets_repo",
     ]);
   });
 });

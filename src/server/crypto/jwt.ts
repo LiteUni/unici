@@ -9,6 +9,7 @@ import {
   encodeUtf8,
 } from "../../shared/encoding.ts";
 import { readBoundedBytes } from "../http/body.ts";
+import { verifySecp256k1Sha256 } from "./secp256k1.ts";
 
 const defaultJwksCacheTtlMs = 300_000;
 const defaultMinJwksRefreshIntervalMs = 60_000;
@@ -627,6 +628,38 @@ export async function verifyEs256Jwt(params: {
   );
   if (!valid) {
     throw new Error("Invalid ES256 JWT signature");
+  }
+  assertClaims({
+    claims: parsed.claims,
+    expectedIssuer: params.expectedIssuer,
+    expectedAudience: params.expectedAudience,
+    expectedLxm: params.expectedLxm,
+    nowSec: params.nowSec ?? Math.floor(Date.now() / 1000),
+    clockSkewSec: params.clockSkewSec ?? defaultClockSkewSec,
+  });
+  return parsed.claims;
+}
+
+export async function verifyEs256kJwt(params: {
+  token: string;
+  publicKeyBytes: Uint8Array;
+  expectedIssuer?: string;
+  expectedAudience?: string;
+  expectedLxm?: string;
+  nowSec?: number;
+  clockSkewSec?: number;
+}): Promise<JwtClaims> {
+  const parsed = parseJwtParts(params.token);
+  if (parsed.header.alg !== "ES256K") {
+    throw new Error(`Unexpected JWT alg: ${parsed.header.alg}`);
+  }
+  const valid = await verifySecp256k1Sha256(
+    params.publicKeyBytes,
+    parsed.signingInput,
+    parsed.signature,
+  );
+  if (!valid) {
+    throw new Error("Invalid ES256K JWT signature");
   }
   assertClaims({
     claims: parsed.claims,

@@ -4,27 +4,39 @@ import { createNodeSqliteDatabase, runMigrations } from "../../../src/server/db/
 import {
   addEvalBinding,
   appendLogChunk,
+  bindProjectTangledIdentity,
   completeAttempt,
   createAttempt,
+  deleteSpindleSecret,
   escalateResourceLedger,
   findOrCreateEvaluation,
   gcLogChunksBefore,
   getCursor,
+  getProjectByRepoDid,
+  getProjectBySlug,
   getProviderCooldown,
   getResourceLedgerEntry,
   listAttemptsForBuild,
+  listBuildsForEvaluation,
   listEvalBindings,
+  listSpindleSecrets,
   onBuildTerminal,
   readLogChunks,
   recordAttemptHeartbeat,
   releaseFailedBuildClaim,
+  resolveBuildId,
+  resolveEvaluationId,
   setCursor,
+  setEvaluationFlakeLock,
   setProviderCooldown,
+  updateProjectDefaultBranch,
   upsertBuildPlan,
   upsertJobset,
   upsertProject,
+  upsertSpindleSecret,
 } from "../../../src/server/db/repository.ts";
 import { decodeUtf8 } from "../../../src/shared/encoding.ts";
+import { toHydraNumericId } from "../../../src/shared/hydra-id.ts";
 
 describe("repository", () => {
   it("runs migrations idempotently and manages evaluation, multi-output build DAG, attempts, ledger, logs, cooldowns, and cursors", async () => {
@@ -427,6 +439,237 @@ describe("repository", () => {
       });
     } finally {
       libsql.close();
+    }
+  });
+
+  it("supports tangled identity, default branch confirmation, flakeLock, lazy hydra_id resolution, and spindle secrets", async () => {
+    const db = createNodeSqliteDatabase(":memory:");
+    try {
+      await runMigrations(db);
+      const project = await upsertProject(db, {
+        slug: "acme/tangled-app",
+        displayName: "Tangled App",
+        forge: "tangled",
+        repoUrl: "https://tangled.example.com/acme/tangled-app",
+      });
+      expect(project.repoDid).toBeNull();
+      expect(project.defaultBranchConfirmed).toBe(false);
+
+      const boundOk = await bindProjectTangledIdentity(db, {
+        projectId: project.id,
+        repoDid: "did:plc:repo99",
+        knotDid: "did:web:knot.example.com",
+      });
+      expect(boundOk).toBe(true);
+      const overwriteAttempt = await bindProjectTangledIdentity(db, {
+        projectId: project.id,
+        repoDid: "did:plc:other",
+        knotDid: "did:web:evil.example.com",
+      });
+      expect(overwriteAttempt).toBe(false);
+      const bound = await getProjectByRepoDid(db, "did:plc:repo99");
+      expect(bound?.id).toBe(project.id);
+      expect(bound?.knotDid).toBe("did:web:knot.example.com");
+
+      await updateProjectDefaultBranch(db, {
+        projectId: project.id,
+        defaultBranch: "develop",
+        confirmed: false,
+      });
+      expect((await getProjectBySlug(db, "acme/tangled-app"))?.defaultBranch).toBe("develop");
+
+      await updateProjectDefaultBranch(db, {
+        projectId: project.id,
+        defaultBranch: "trunk",
+        confirmed: true,
+      });
+      await updateProjectDefaultBranch(db, {
+        projectId: project.id,
+        defaultBranch: "ignored",
+        confirmed: false,
+      });
+      const afterBranch = await getProjectBySlug(db, "acme/tangled-app");
+      expect(afterBranch?.defaultBranch).toBe("trunk");
+      expect(afterBranch?.defaultBranchConfirmed).toBe(true);
+
+      const jobset = await upsertJobset(db, { projectId: project.id, name: "main" });
+      const { evaluation } = await findOrCreateEvaluation(db, {
+        projectId: project.id,
+        jobsetId: jobset.id,
+        commitSha: "sha-hydra",
+      });
+      expect(evaluation.hydraId).toBe(toHydraNumericId(evaluation.id));
+      expect(evaluation.flakeLock).toBeNull();
+
+      await setEvaluationFlakeLock(db, evaluation.id, '{"root":"root","nodes":{"root":{}}}');
+      expect(
+        (
+          await db.first<{ flake_lock: string | null }>(
+            "SELECT flake_lock FROM evaluations WHERE id = ?",
+            [evaluation.id],
+          )
+        )?.flake_lock,
+      ).toBe('{"root":"root","nodes":{"root":{}}}');
+
+      const [build] = await upsertBuildPlan(db, {
+        evaluationId: evaluation.id,
+        projectId: project.id,
+        jobsetId: jobset.id,
+        trustTier: "trusted_only",
+        builds: [
+          {
+            attrPath: "packages.x86_64-linux.app",
+            system: "x86_64-linux",
+            drvPath: "/nix/store/app-hydra.drv",
+            nixName: "app-hydra",
+            outputs: [{ name: "out", outPath: "/nix/store/app-hydra-out" }],
+          },
+        ],
+      });
+      expect(build?.hydraId).toBe(toHydraNumericId(build!.id));
+
+      expect(await resolveEvaluationId(db, evaluation.id)).toBe(evaluation.id);
+      expect(await resolveEvaluationId(db, String(evaluation.hydraId))).toBe(evaluation.id);
+      expect(await resolveBuildId(db, String(build!.hydraId))).toBe(build!.id);
+      expect(await resolveBuildId(db, "999999999")).toBeNull();
+
+      // Simulate legacy rows with NULL hydra_id and verify lazy backfill
+      await db.run("UPDATE evaluations SET hydra_id = NULL WHERE id = ?", [evaluation.id]);
+      await db.run("UPDATE builds SET hydra_id = NULL WHERE id = ?", [build!.id]);
+      expect(await resolveEvaluationId(db, String(evaluation.hydraId))).toBe(evaluation.id);
+      expect(await resolveBuildId(db, String(build!.hydraId))).toBe(build!.id);
+      expect(
+        (
+          await db.first<{ hydra_id: number | null }>(
+            "SELECT hydra_id FROM evaluations WHERE id = ?",
+            [evaluation.id],
+          )
+        )?.hydra_id,
+      ).toBe(evaluation.hydraId);
+      expect(
+        (
+          await db.first<{ hydra_id: number | null }>("SELECT hydra_id FROM builds WHERE id = ?", [
+            build!.id,
+          ])
+        )?.hydra_id,
+      ).toBe(build!.hydraId);
+
+      // Colliding indexed hydra_id fails loudly instead of silently returning the wrong record
+      const { evaluation: collidingEval } = await findOrCreateEvaluation(db, {
+        projectId: project.id,
+        jobsetId: jobset.id,
+        commitSha: "sha-hydra-collision",
+      });
+      await db.run("UPDATE evaluations SET hydra_id = ? WHERE id = ?", [
+        evaluation.hydraId!,
+        collidingEval.id,
+      ]);
+      await expect(resolveEvaluationId(db, String(evaluation.hydraId))).rejects.toThrow(
+        `Ambiguous Hydra numeric id ${evaluation.hydraId} in evaluations`,
+      );
+
+      // Indexed vs legacy NULL collision is also detected (evaluation.id hashes to evaluation.hydraId)
+      await db.run("UPDATE evaluations SET hydra_id = NULL WHERE id = ?", [evaluation.id]);
+      await expect(resolveEvaluationId(db, String(evaluation.hydraId))).rejects.toThrow(
+        `Ambiguous Hydra numeric id ${evaluation.hydraId} in evaluations`,
+      );
+
+      const ct1 = new Uint8Array([1, 2, 3]);
+      const iv1 = new Uint8Array([4, 5, 6]);
+      const ct2 = new Uint8Array([7, 8, 9]);
+      const iv2 = new Uint8Array([10, 11, 12]);
+      await upsertSpindleSecret(db, {
+        repoDid: "did:plc:repo99",
+        key: "TOKEN",
+        ciphertext: ct1,
+        iv: iv1,
+        createdBy: "did:plc:owner",
+        createdAt: 100,
+      });
+      await upsertSpindleSecret(db, {
+        repoDid: "did:plc:repo99",
+        key: "TOKEN",
+        ciphertext: ct2,
+        iv: iv2,
+        createdBy: "did:plc:owner2",
+        createdAt: 200,
+      });
+      expect(await listSpindleSecrets(db, "did:plc:repo99")).toEqual([
+        {
+          repoDid: "did:plc:repo99",
+          key: "TOKEN",
+          ciphertext: ct2,
+          iv: iv2,
+          createdBy: "did:plc:owner2",
+          createdAt: 200,
+        },
+      ]);
+      expect(await deleteSpindleSecret(db, "did:plc:repo99", "MISSING")).toBe(false);
+      expect(await deleteSpindleSecret(db, "did:plc:repo99", "TOKEN")).toBe(true);
+      expect(await listSpindleSecrets(db, "did:plc:repo99")).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("resolves build_outputs foreign keys cleanly under concurrent upsertBuildPlan calls", async () => {
+    const db = createNodeSqliteDatabase(":memory:");
+    try {
+      await runMigrations(db);
+      const project = await upsertProject(db, {
+        slug: "acme/concurrent-plan",
+        displayName: "Concurrent Plan",
+        forge: "github",
+        repoUrl: "https://github.com/acme/concurrent-plan",
+      });
+      const jobset = await upsertJobset(db, { projectId: project.id, name: "main" });
+      const { evaluation } = await findOrCreateEvaluation(db, {
+        projectId: project.id,
+        jobsetId: jobset.id,
+        commitSha: "concurrent-sha",
+      });
+      const planItem = {
+        attrPath: "packages.aarch64-darwin.app",
+        system: "aarch64-darwin",
+        drvPath: "/nix/store/concurrent.drv",
+        nixName: "app",
+        outputs: [{ name: "out", outPath: "/nix/store/concurrent-out" }],
+      };
+      const [first, second] = await Promise.all([
+        upsertBuildPlan(db, {
+          evaluationId: evaluation.id,
+          projectId: project.id,
+          jobsetId: jobset.id,
+          trustTier: "trusted_only",
+          builds: [planItem],
+        }),
+        upsertBuildPlan(db, {
+          evaluationId: evaluation.id,
+          projectId: project.id,
+          jobsetId: jobset.id,
+          trustTier: "trusted_only",
+          builds: [
+            {
+              ...planItem,
+              outputs: [
+                { name: "out", outPath: "/nix/store/concurrent-out" },
+                { name: "dev", outPath: "/nix/store/concurrent-dev" },
+              ],
+            },
+          ],
+        }),
+      ]);
+      expect(first).toHaveLength(1);
+      expect(second).toHaveLength(1);
+      expect(first[0]!.id).toBe(second[0]!.id);
+      const finalBuilds = await listBuildsForEvaluation(db, evaluation.id);
+      expect(finalBuilds).toHaveLength(1);
+      expect(finalBuilds[0]!.outputs.map((output) => output.name).toSorted()).toEqual([
+        "dev",
+        "out",
+      ]);
+    } finally {
+      db.close();
     }
   });
 });

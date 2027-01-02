@@ -44,7 +44,9 @@ Nix packaging and the systemd service module live in `flake.nix` and `nix/nixos-
 
 Reference `action.yml` (`LiteUni/unici`) in a job with `id-token: write`, and pair it with `status/action.yml` (`LiteUni/unici/status`, `if: always()`) at the end of the job so the post step receives the real final `${{ job.status }}`. Prebuilt bundles are tracked in `action/dist/*.mjs` and verified against `pnpm run build:action` in `.github/workflows/ci.yml`.
 
-Set `mode: auto` (default) to run `nix-eval-jobs` when `targets-file` or `flake.nix` is present and fall back to a synthetic job entry otherwise, `mode: nix` for Nix repositories (including `nix-actions` target arrays), or `mode: job` for non-Nix jobs. Matrix jobs in `job` mode share `GITHUB_JOB`, so pass a unique `job-name` per matrix leg (for example `check-${{ matrix.os }}-${{ matrix.node }}`) to avoid colliding on `job:gha:<runId>:<attempt>:<jobName>`. See `action.yml` and `status/action.yml` for all inputs and outputs.
+Set `mode: auto` (default) to run `nix-eval-jobs` when `targets-file` or `flake.nix` is present and fall back to a synthetic job entry otherwise, `mode: nix` for Nix repositories (including `nix-actions` target arrays), or `mode: job` for non-Nix jobs. Matrix jobs in `job` mode share `GITHUB_JOB`, so pass a unique `job-name` per matrix leg (for example `check-${{ matrix.os }}-${{ matrix.node }}`) to avoid colliding on `job:gha:<runId>:<attempt>:<jobName>`.
+
+For split plan-and-build workflows, pass `scheduled-targets-file` alongside `targets-file` to overlay uncached build selections, set `finalize: "false"` on the plan job so downstream jobs complete the evaluation on success (failures and cancellations still finalize), and pass `built-outputs-file` on the build job so `post` emits per-derivation terminal events in batches of up to 100. For cloud macOS fallback setup (Cirrus CI, CircleCI, Codemagic), see [docs/macos-fallback.md](docs/macos-fallback.md). See `action.yml` and `status/action.yml` for all inputs and outputs.
 
 ## License
 

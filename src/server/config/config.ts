@@ -28,6 +28,7 @@ export const providerConfigSchema = v.object({
     "trusted_only",
   ]),
   systems: v.optional(v.array(v.string()), []),
+  projects: v.optional(v.array(v.pipe(v.string(), v.minLength(1))), []),
   endpoint: v.optional(v.string()),
   tokenEnv: v.optional(v.string()),
   metadata: v.optional(v.record(v.string(), v.string()), {}),

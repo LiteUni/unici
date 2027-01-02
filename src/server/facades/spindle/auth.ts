@@ -1,8 +1,9 @@
 import * as v from "valibot";
-import { decodeJsonBase64Url, encodeBase64Url } from "../../../shared/encoding.ts";
+import { decodeBase64Url, decodeJsonBase64Url, encodeBase64Url } from "../../../shared/encoding.ts";
 import type { SpindleAdmission } from "../../config/config.ts";
 import type { JwtClaims } from "../../crypto/jwt.ts";
-import { verifyEs256Jwt } from "../../crypto/jwt.ts";
+import { verifyEs256Jwt, verifyEs256kJwt } from "../../crypto/jwt.ts";
+import { decompressSecp256k1PublicKey } from "../../crypto/secp256k1.ts";
 import { readBoundedBytes } from "../../http/body.ts";
 import { isDisallowedExternalHost, isLoopbackHostname } from "../../http/url.ts";
 
@@ -24,17 +25,35 @@ const verificationMethodSchema = v.looseObject({
   publicKeyJwk: v.optional(v.record(v.string(), v.unknown())),
 });
 
+const serviceEntrySchema = v.looseObject({
+  id: v.string(),
+  type: v.string(),
+  serviceEndpoint: v.optional(v.string()),
+});
+
 const didDocumentSchema = v.looseObject({
   id: v.string(),
   verificationMethod: v.optional(v.array(verificationMethodSchema), []),
+  service: v.optional(v.array(serviceEntrySchema), []),
+});
+
+export type DidDocument = v.InferOutput<typeof didDocumentSchema>;
+export type DidDocumentService = v.InferOutput<typeof serviceEntrySchema>;
+
+const unverifiedHeaderSchema = v.looseObject({
+  alg: v.picklist(["ES256", "ES256K"]),
 });
 
 const unverifiedIssSchema = v.looseObject({
   iss: v.pipe(v.string(), v.minLength(1)),
 });
 
+export type DidVerificationKey =
+  | { alg: "ES256"; key: CryptoKey }
+  | { alg: "ES256K"; publicKeyBytes: Uint8Array };
+
 interface CachedDidKeys {
-  keys: CryptoKey[];
+  keys: DidVerificationKey[];
   expiresAtMs: number;
 }
 
@@ -128,11 +147,21 @@ function bigIntToBytes32(value: bigint): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-async function importP256MultibaseKey(publicKeyMultibase: string): Promise<CryptoKey | null> {
+async function importMultibaseKey(publicKeyMultibase: string): Promise<DidVerificationKey | null> {
   if (!publicKeyMultibase.startsWith("z")) {
     return null;
   }
   const decoded = decodeBase58Btc(publicKeyMultibase.slice(1));
+  if (decoded.byteLength < 3) {
+    return null;
+  }
+  if (decoded[0] === 0xe7 && decoded[1] === 0x01) {
+    const publicKeyBytes = decoded.slice(2);
+    if (!decompressSecp256k1PublicKey(publicKeyBytes)) {
+      return null;
+    }
+    return { alg: "ES256K", publicKeyBytes };
+  }
   if (decoded.byteLength !== 35 || decoded[0] !== 0x80 || decoded[1] !== 0x24) {
     return null;
   }
@@ -163,9 +192,14 @@ async function importP256MultibaseKey(publicKeyMultibase: string): Promise<Crypt
     x: encodeBase64Url(xBytes),
     y: encodeBase64Url(yBytes),
   };
-  return crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, true, [
-    "verify",
-  ]);
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    jwk,
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["verify"],
+  );
+  return { alg: "ES256", key };
 }
 
 function isLowercaseAlphanumeric(value: string): boolean {
@@ -258,9 +292,55 @@ export function resolveDidDocumentUrl(
   throw new Error(`Unsupported DID method: ${did}`);
 }
 
-export type DidKeyResolver = (did: string) => Promise<CryptoKey[]>;
-
 const textDecoder = new TextDecoder();
+
+export async function fetchDidDocument(params: {
+  did: string;
+  plcDirectoryUrl: string;
+  fetchImpl?: typeof fetch;
+  fetchTimeoutMs?: number;
+  allowedDidWebHosts?: readonly string[];
+  allowInsecureLocalhost?: boolean;
+}): Promise<DidDocument> {
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const fetchTimeoutMs = params.fetchTimeoutMs ?? defaultDidFetchTimeoutMs;
+  const allowInsecureLocalhost = params.allowInsecureLocalhost ?? false;
+  const allowedHosts = params.allowedDidWebHosts
+    ? new Set(params.allowedDidWebHosts.map((host) => host.toLowerCase()))
+    : null;
+  const docUrl = resolveDidDocumentUrl(params.did, params.plcDirectoryUrl, allowInsecureLocalhost);
+  if (params.did.startsWith("did:web:") && allowedHosts !== null) {
+    const host = new URL(docUrl).hostname.toLowerCase();
+    if (!allowedHosts.has(host)) {
+      throw new Error(`did:web host ${host} is not allowlisted`);
+    }
+  }
+  const response = await fetchImpl(docUrl, {
+    headers: { accept: "application/json" },
+    redirect: "manual",
+    signal: AbortSignal.timeout(fetchTimeoutMs),
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to resolve DID ${params.did}: HTTP ${response.status}`);
+  }
+  const bodyResult = await readBoundedBytes(response, maxDidDocumentBytes, "DID document");
+  if (!bodyResult.ok) {
+    throw new Error(`Failed to resolve DID ${params.did}: ${bodyResult.error}`);
+  }
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(textDecoder.decode(bodyResult.value));
+  } catch {
+    throw new Error(`Failed to parse DID document for ${params.did}`);
+  }
+  const parsed = v.parse(didDocumentSchema, rawJson);
+  if (parsed.id !== params.did) {
+    throw new Error(`DID document id mismatch: expected ${params.did}, got ${parsed.id}`);
+  }
+  return parsed;
+}
+
+export type DidKeyResolver = (did: string) => Promise<readonly DidVerificationKey[]>;
 
 export function createDidResolver(options: {
   plcDirectoryUrl: string;
@@ -269,18 +349,12 @@ export function createDidResolver(options: {
   fetchTimeoutMs?: number;
   allowedDidWebHosts?: readonly string[];
   allowInsecureLocalhost?: boolean;
-}): DidKeyResolver {
-  const fetchImpl = options.fetchImpl ?? fetch;
+}): (did: string) => Promise<DidVerificationKey[]> {
   const cacheTtlMs = options.cacheTtlMs ?? defaultDidCacheTtlMs;
-  const fetchTimeoutMs = options.fetchTimeoutMs ?? defaultDidFetchTimeoutMs;
-  const allowInsecureLocalhost = options.allowInsecureLocalhost ?? false;
-  const allowedHosts = options.allowedDidWebHosts
-    ? new Set(options.allowedDidWebHosts.map((host) => host.toLowerCase()))
-    : null;
 
-  return async (did: string): Promise<CryptoKey[]> => {
+  return async (did: string): Promise<DidVerificationKey[]> => {
     if (did.startsWith("did:key:")) {
-      const key = await importP256MultibaseKey(did.slice("did:key:".length));
+      const key = await importMultibaseKey(did.slice("did:key:".length));
       if (!key) {
         throw new Error(`Unsupported did:key algorithm: ${did}`);
       }
@@ -293,38 +367,17 @@ export function createDidResolver(options: {
       return cached.keys;
     }
 
-    const docUrl = resolveDidDocumentUrl(did, options.plcDirectoryUrl, allowInsecureLocalhost);
-    if (did.startsWith("did:web:") && allowedHosts !== null) {
-      const host = new URL(docUrl).hostname.toLowerCase();
-      if (!allowedHosts.has(host)) {
-        throw new Error(`did:web host ${host} is not allowlisted`);
-      }
-    }
-    const response = await fetchImpl(docUrl, {
-      headers: { accept: "application/json" },
-      redirect: "manual",
-      signal: AbortSignal.timeout(fetchTimeoutMs),
+    const parsed = await fetchDidDocument({
+      did,
+      plcDirectoryUrl: options.plcDirectoryUrl,
+      fetchImpl: options.fetchImpl,
+      fetchTimeoutMs: options.fetchTimeoutMs,
+      allowedDidWebHosts: options.allowedDidWebHosts,
+      allowInsecureLocalhost: options.allowInsecureLocalhost,
     });
-    if (!response.ok) {
-      throw new Error(`Failed to resolve DID ${did}: HTTP ${response.status}`);
-    }
-    const bodyResult = await readBoundedBytes(response, maxDidDocumentBytes, "DID document");
-    if (!bodyResult.ok) {
-      throw new Error(`Failed to resolve DID ${did}: ${bodyResult.error}`);
-    }
-    let rawJson: unknown;
-    try {
-      rawJson = JSON.parse(textDecoder.decode(bodyResult.value));
-    } catch {
-      throw new Error(`Failed to parse DID document for ${did}`);
-    }
-    const parsed = v.parse(didDocumentSchema, rawJson);
-    if (parsed.id !== did) {
-      throw new Error(`DID document id mismatch: expected ${did}, got ${parsed.id}`);
-    }
 
     // Accept only the ATProto signing verification method owned by this DID
-    const keys: CryptoKey[] = [];
+    const keys: DidVerificationKey[] = [];
     for (const method of parsed.verificationMethod) {
       if (
         (method.id !== `${did}#atproto` && method.id !== "#atproto") ||
@@ -332,30 +385,46 @@ export function createDidResolver(options: {
       ) {
         continue;
       }
-      if (
-        method.publicKeyJwk &&
-        method.publicKeyJwk.kty === "EC" &&
-        method.publicKeyJwk.crv === "P-256"
-      ) {
-        const imported = await crypto.subtle.importKey(
-          "jwk",
-          method.publicKeyJwk as JsonWebKey,
-          { name: "ECDSA", namedCurve: "P-256" },
-          true,
-          ["verify"],
-        );
-        keys.push(imported);
-        continue;
+      if (method.publicKeyJwk && method.publicKeyJwk.kty === "EC") {
+        if (method.publicKeyJwk.crv === "P-256") {
+          const imported = await crypto.subtle.importKey(
+            "jwk",
+            method.publicKeyJwk as JsonWebKey,
+            { name: "ECDSA", namedCurve: "P-256" },
+            true,
+            ["verify"],
+          );
+          keys.push({ alg: "ES256", key: imported });
+          continue;
+        }
+        if (
+          method.publicKeyJwk.crv === "secp256k1" &&
+          typeof method.publicKeyJwk.x === "string" &&
+          typeof method.publicKeyJwk.y === "string"
+        ) {
+          const xBytes = decodeBase64Url(method.publicKeyJwk.x);
+          const yBytes = decodeBase64Url(method.publicKeyJwk.y);
+          if (xBytes.byteLength === 32 && yBytes.byteLength === 32) {
+            const uncompressed = new Uint8Array(65);
+            uncompressed[0] = 0x04;
+            uncompressed.set(xBytes, 1);
+            uncompressed.set(yBytes, 33);
+            if (decompressSecp256k1PublicKey(uncompressed)) {
+              keys.push({ alg: "ES256K", publicKeyBytes: uncompressed });
+              continue;
+            }
+          }
+        }
       }
       if (method.publicKeyMultibase) {
-        const imported = await importP256MultibaseKey(method.publicKeyMultibase);
+        const imported = await importMultibaseKey(method.publicKeyMultibase);
         if (imported) {
           keys.push(imported);
         }
       }
     }
     if (keys.length === 0) {
-      throw new Error(`No ES256 #atproto verification key found for ${did}`);
+      throw new Error(`No ES256/ES256K #atproto verification key found for ${did}`);
     }
     if (didKeyCache.size >= maxDidCacheEntries) {
       for (const [cachedDid, cachedEntry] of didKeyCache) {
@@ -391,13 +460,34 @@ export function extractBearerToken(authorizationHeader: string | undefined): str
   return token.length > 0 ? token : null;
 }
 
-function peekJwtIssuer(token: string): string {
+export function extractWebSocketSubprotocolAuth(
+  subprotocolHeader: string | undefined,
+): { token: string; responseProtocol: "tangled.token" } | null {
+  if (!subprotocolHeader) {
+    return null;
+  }
+  const parts = subprotocolHeader
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (parts.length !== 2 || parts[0] !== "tangled.token") {
+    return null;
+  }
+  const token = parts[1];
+  if (!token) {
+    return null;
+  }
+  return { token, responseProtocol: "tangled.token" };
+}
+
+function peekJwtHeaderAndIssuer(token: string): { alg: "ES256" | "ES256K"; iss: string } {
   const parts = token.split(".");
-  if (parts.length !== 3 || !parts[1]) {
+  if (parts.length !== 3 || !parts[0] || !parts[1]) {
     throw new Error("Malformed JWT: expected 3 segments");
   }
-  const parsed = v.parse(unverifiedIssSchema, decodeJsonBase64Url(parts[1]));
-  return parsed.iss;
+  const header = v.parse(unverifiedHeaderSchema, decodeJsonBase64Url(parts[0]));
+  const claims = v.parse(unverifiedIssSchema, decodeJsonBase64Url(parts[1]));
+  return { alg: header.alg, iss: claims.iss };
 }
 
 export type ServiceAuthResult =
@@ -405,14 +495,15 @@ export type ServiceAuthResult =
   | { ok: false; status: 401; error: string; message: string };
 
 export async function verifySpindleServiceAuth(params: {
-  authorizationHeader: string | undefined;
+  authorizationHeader?: string | undefined;
+  token?: string | undefined;
   expectedAudience: string;
   expectedLxm: string;
   resolveDidKeys: DidKeyResolver;
   nowSec?: number;
   clockSkewSec?: number;
 }): Promise<ServiceAuthResult> {
-  const token = extractBearerToken(params.authorizationHeader);
+  const token = params.token ?? extractBearerToken(params.authorizationHeader);
   if (!token) {
     return {
       ok: false,
@@ -421,9 +512,12 @@ export async function verifySpindleServiceAuth(params: {
       message: "Missing Bearer service auth JWT",
     };
   }
+  let alg: "ES256" | "ES256K";
   let issuer: string;
   try {
-    issuer = peekJwtIssuer(token);
+    const peeked = peekJwtHeaderAndIssuer(token);
+    alg = peeked.alg;
+    issuer = peeked.iss;
   } catch (error) {
     return {
       ok: false,
@@ -432,9 +526,9 @@ export async function verifySpindleServiceAuth(params: {
       message: error instanceof Error ? error.message : "Malformed service auth JWT",
     };
   }
-  let keys: CryptoKey[];
+  let rawKeys: readonly DidVerificationKey[];
   try {
-    keys = await params.resolveDidKeys(issuer);
+    rawKeys = await params.resolveDidKeys(issuer);
   } catch (error) {
     return {
       ok: false,
@@ -443,18 +537,38 @@ export async function verifySpindleServiceAuth(params: {
       message: error instanceof Error ? error.message : `Failed to resolve DID ${issuer}`,
     };
   }
+  const matchingKeys = rawKeys.filter((entry) => entry.alg === alg);
+  if (matchingKeys.length === 0) {
+    return {
+      ok: false,
+      status: 401,
+      error: "InvalidToken",
+      message: `No ${alg} verification key found for ${issuer}`,
+    };
+  }
   let lastError: unknown;
-  for (const key of keys) {
+  for (const keyEntry of matchingKeys) {
     try {
-      const claims = await verifyEs256Jwt({
-        token,
-        publicKey: key,
-        expectedIssuer: issuer,
-        expectedAudience: params.expectedAudience,
-        expectedLxm: params.expectedLxm,
-        nowSec: params.nowSec,
-        clockSkewSec: params.clockSkewSec,
-      });
+      const claims =
+        keyEntry.alg === "ES256"
+          ? await verifyEs256Jwt({
+              token,
+              publicKey: keyEntry.key,
+              expectedIssuer: issuer,
+              expectedAudience: params.expectedAudience,
+              expectedLxm: params.expectedLxm,
+              nowSec: params.nowSec,
+              clockSkewSec: params.clockSkewSec,
+            })
+          : await verifyEs256kJwt({
+              token,
+              publicKeyBytes: keyEntry.publicKeyBytes,
+              expectedIssuer: issuer,
+              expectedAudience: params.expectedAudience,
+              expectedLxm: params.expectedLxm,
+              nowSec: params.nowSec,
+              clockSkewSec: params.clockSkewSec,
+            });
       if (typeof claims.jti === "string" && claims.jti.length > 0 && claims.exp !== undefined) {
         const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
         const clockSkewSec = params.clockSkewSec ?? 60;
@@ -541,6 +655,8 @@ export function isDidAllowedByAdmission(params: {
 export function isCallerAuthorizedForRepo(params: {
   callerDid: string;
   repoDid: string;
+  ownerDid?: string;
+  repoAdmitted?: boolean;
   collaborators?: readonly string[];
   adminDids?: readonly string[];
   admission: SpindleAdmission;
@@ -550,13 +666,34 @@ export function isCallerAuthorizedForRepo(params: {
   if (params.adminDids?.includes(params.callerDid)) {
     return true;
   }
-  const isOwner = params.callerDid === params.repoDid;
-  if (isOwner) {
+  const ownerDid = params.ownerDid ?? params.repoDid;
+  if (params.callerDid === ownerDid) {
     return isDidAllowedByAdmission({
       did: params.callerDid,
       admission: params.admission,
       allowedDids: params.allowedDids,
     });
+  }
+  // Recognize org.tangled.repo.mintToken JWTs whose issuer is the repository DID itself
+  if (params.callerDid === params.repoDid) {
+    if (params.admission === "closed") {
+      return false;
+    }
+    if (params.repoAdmitted) {
+      return true;
+    }
+    return (
+      isDidAllowedByAdmission({
+        did: params.repoDid,
+        admission: params.admission,
+        allowedDids: params.allowedDids,
+      }) ||
+      isDidAllowedByAdmission({
+        did: ownerDid,
+        admission: params.admission,
+        allowedDids: params.allowedDids,
+      })
+    );
   }
   if (params.ownerOnly) {
     return false;

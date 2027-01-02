@@ -11,6 +11,7 @@ export interface LayoutOptions {
   cssPath: string;
   breadcrumbs?: readonly BreadcrumbItem[];
   alternateJsonUrl?: string;
+  autoRefreshSec?: number;
   body: SafeHtml;
 }
 
@@ -38,6 +39,12 @@ function renderBreadcrumbs(items: readonly BreadcrumbItem[]): SafeHtml {
 export function renderLayout(options: LayoutOptions): string {
   const safeCssPath = safeHref(options.cssPath) ?? "/styles.css";
   const safeJsonUrl = safeHref(options.alternateJsonUrl);
+  const refreshSec =
+    options.autoRefreshSec !== undefined &&
+    Number.isFinite(options.autoRefreshSec) &&
+    options.autoRefreshSec > 0
+      ? Math.round(options.autoRefreshSec)
+      : null;
   const fullTitle =
     options.title === options.instanceName
       ? options.instanceName
@@ -49,6 +56,7 @@ export function renderLayout(options: LayoutOptions): string {
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
         <meta name="color-scheme" content="light dark" />
+        ${refreshSec !== null ? html`<meta http-equiv="refresh" content="${refreshSec}" />` : null}
         <title>${fullTitle}</title>
         <link rel="stylesheet" href="${safeCssPath}" />
         ${safeJsonUrl ? html`<link rel="alternate" type="application/json" href="${safeJsonUrl}" />` : null}

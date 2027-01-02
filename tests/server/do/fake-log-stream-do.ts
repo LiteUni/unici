@@ -8,12 +8,12 @@ import {
 } from "../../../src/server/do/log-stream.ts";
 
 export class FakeWebSocket implements WebSocketLike {
-  readonly sent: string[] = [];
+  readonly sent: Array<string | Uint8Array> = [];
   readonly closes: Array<{ code?: number | undefined; reason?: string | undefined }> = [];
   failOnSend = false;
   failOnClose = false;
 
-  send(data: string): void {
+  send(data: string | Uint8Array): void {
     if (this.failOnSend) {
       throw new Error("socket closed");
     }
@@ -80,8 +80,12 @@ export function createFakeLogStreamDoHarness() {
             return { 0: client, 1: server };
           },
           createAutoResponsePair: (request, response) => ({ request, response }),
-          createUpgradeResponse: (clientSocket) => {
-            const response = new Response(null, { status: 200 });
+          createUpgradeResponse: (clientSocket, responseProtocol) => {
+            const headers = new Headers();
+            if (responseProtocol !== undefined) {
+              headers.set("Sec-WebSocket-Protocol", responseProtocol);
+            }
+            const response = new Response(null, { status: 200, headers });
             Object.defineProperty(response, "status", { value: 101 });
             Object.defineProperty(response, "webSocket", { value: clientSocket });
             return response;

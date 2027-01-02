@@ -95,6 +95,8 @@ describe("cloud compute providers", () => {
     expect(runPayload.parameters.unici_server_url).toBe("https://ci.example.com");
     expect(runPayload.parameters.unici_attempt_id).toBe("att-1");
     expect(runPayload.parameters.unici_claim_token).toBe("tok-123");
+    expect(runPayload.parameters.unici_commit_sha).toBe("deadbeef");
+    expect((runPayload as { checkout?: unknown }).checkout).toEqual({ sha: "deadbeef" });
 
     await provider.cancel("pipe-1");
     expect(calls.some((call) => call.url.endsWith("/workflow/wf-active/cancel"))).toBe(true);
@@ -117,6 +119,12 @@ describe("cloud compute providers", () => {
       { id: "cirrus", token: "t", repositoryId: "repo-1" },
     );
     expect(yaml).toContain('UNICI_CLAIM_TOKEN: "tok\\"\\n  evil: true"');
+    expect(yaml).toContain('UNICI_COMMIT_SHA: "deadbeef"');
+    expect(yaml).toContain('UNICI_GIT_REF: "refs/heads/main"');
+    expect(yaml).toContain('UNICI_PROJECT_SLUG: "acme/widgets"');
+    expect(yaml).toContain("git checkout --detach");
+    expect(yaml).toContain("https://install.determinate.systems/nix");
+    expect(yaml).toContain("nix-daemon.sh");
     expect(yaml).toContain("macos_instance:");
 
     const calls: string[] = [];
@@ -192,6 +200,9 @@ describe("cloud compute providers", () => {
     expect(Object.keys(body.environment.variables).toSorted()).toEqual([
       "UNICI_ATTEMPT_ID",
       "UNICI_CLAIM_TOKEN",
+      "UNICI_COMMIT_SHA",
+      "UNICI_GIT_REF",
+      "UNICI_PROJECT_SLUG",
       "UNICI_SERVER_URL",
     ]);
 
@@ -213,14 +224,18 @@ describe("cloud compute providers", () => {
     expect(preview.event).toBe("api_trigger_lg");
     expect(preview.cpus).toBe(16);
     expect(preview.yaml).toContain("cnb:arch:arm64:v8");
+    expect(preview.yaml).toContain('UNICI_COMMIT_SHA: "deadbeef"');
+    expect(preview.yaml).toContain('UNICI_PROJECT_SLUG: "acme/widgets"');
     expect(preview.yaml).not.toContain("UNICI_CLAIM_TOKEN");
 
     const urls: string[] = [];
+    let startBody: Record<string, unknown> | undefined;
     const provider = createProviderFromConfig(
       { id: "cnb", kind: "cnb", token: "cnb-tok", projectSlug: "acme/ci-runner" },
-      async (input) => {
+      async (input, init) => {
         urls.push(String(input));
         if (String(input).includes("/-/build/start")) {
+          startBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
           return new Response(JSON.stringify({ sn: "cnb-sn-77" }), { status: 200 });
         }
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -229,6 +244,7 @@ describe("cloud compute providers", () => {
 
     const res = await provider.dispatch(linuxReq);
     expect(res.externalRunId).toBe("cnb-sn-77");
+    expect(startBody?.sha).toBe("deadbeef");
     await provider.cancel("cnb-sn-77");
     expect(urls).toEqual([
       "https://api.cnb.cool/acme/ci-runner/-/build/start",
@@ -244,6 +260,7 @@ describe("cloud compute providers", () => {
         enabled: true,
         trustTiers: ["ephemeral_sandboxed"],
         systems: ["x86_64-linux"],
+        projects: [],
         tokenEnv: "CNB_TOKEN",
         metadata: { projectSlug: "acme/runners", priority: "10", maxMemoryMb: "32768" },
       },
@@ -258,5 +275,67 @@ describe("cloud compute providers", () => {
         trustTier: "ephemeral_sandboxed",
       }),
     ).rejects.toBeInstanceOf(ProviderError);
+  });
+
+  it("scopes providers via projects, metadata.projects CSV, and CircleCI gh/github slug inference", () => {
+    const inferredGh = createProviderFromServerConfig(
+      {
+        id: "cci-gh",
+        kind: "circleci",
+        enabled: true,
+        trustTiers: ["trusted_only"],
+        systems: ["aarch64-darwin"],
+        projects: [],
+        tokenEnv: "T",
+        metadata: { projectSlug: "gh/Acme/Widgets" },
+      },
+      () => "tok",
+    );
+    expect(inferredGh.allowedProjects).toEqual(["acme/widgets"]);
+
+    const inferredGithub = createProviderFromServerConfig(
+      {
+        id: "cci-github",
+        kind: "circleci",
+        enabled: true,
+        trustTiers: ["trusted_only"],
+        systems: ["aarch64-darwin"],
+        projects: [],
+        tokenEnv: "T",
+        metadata: { projectSlug: "github/org/repo" },
+      },
+      () => "tok",
+    );
+    expect(inferredGithub.allowedProjects).toEqual(["org/repo"]);
+
+    const csvScoped = createProviderFromServerConfig(
+      {
+        id: "cirrus-csv",
+        kind: "cirrus",
+        enabled: true,
+        trustTiers: ["trusted_only"],
+        systems: ["aarch64-darwin"],
+        projects: [],
+        tokenEnv: "T",
+        metadata: { repositoryId: "123", projects: "Acme/One, acme/two" },
+      },
+      () => "tok",
+    );
+    expect(csvScoped.allowedProjects).toEqual(["acme/one", "acme/two"]);
+
+    const explicitScoped = createProviderFromServerConfig(
+      {
+        id: "cm-explicit",
+        kind: "codemagic",
+        enabled: true,
+        trustTiers: ["trusted_only"],
+        systems: ["aarch64-darwin"],
+        projects: ["Acme/Only"],
+        tokenEnv: "T",
+        metadata: { appId: "a", workflowId: "w", projects: "ignored/repo" },
+      },
+      () => "tok",
+    );
+    expect(explicitScoped.allowedProjects).toEqual(["acme/only"]);
   });
 });

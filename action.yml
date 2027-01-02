@@ -14,6 +14,16 @@ inputs:
   targets-file:
     description: Optional path to a pre-evaluated nix-eval-jobs JSON/JSONL, nix-actions target JSON, or build-plan JSON file
     required: false
+  scheduled-targets-file:
+    description: Optional path to a targets JSON/JSONL file marking which entries from targets-file are uncached and scheduled to build
+    required: false
+  built-outputs-file:
+    description: Optional path to a newline-delimited file of realised /nix/store/... output paths used by the post step to emit per-derivation terminal build events
+    required: false
+  finalize:
+    description: Whether the post step completes the evaluation when the job succeeds (set false on a pre-build plan job so downstream jobs finalize it; failed or cancelled jobs still finalize)
+    required: false
+    default: "true"
   attr-roots:
     description: Optional comma- or newline-separated flake attribute roots to evaluate with nix-eval-jobs
     required: false

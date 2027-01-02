@@ -43,6 +43,7 @@ export interface ComputeProvider {
   readonly kind: "circleci" | "cirrus" | "codemagic" | "cnb";
   readonly capabilities: ProviderCapabilities;
   readonly trustTier: readonly TrustTier[];
+  readonly allowedProjects?: readonly string[];
   dispatch(request: ProviderDispatchRequest): Promise<ProviderDispatchResult>;
   cancel(externalRunId: string): Promise<void>;
 }
@@ -76,11 +77,19 @@ export type ComputeProviderConfig =
   | ({ kind: "cnb" } & CnbProviderConfig);
 
 export function buildWorkerEnv(request: ProviderDispatchRequest): Record<string, string> {
-  return {
+  const env: Record<string, string> = {
     UNICI_SERVER_URL: request.serverUrl,
     UNICI_ATTEMPT_ID: request.attemptId,
     UNICI_CLAIM_TOKEN: request.claimToken,
+    UNICI_PROJECT_SLUG: request.projectSlug,
   };
+  if (request.commitSha) {
+    env.UNICI_COMMIT_SHA = request.commitSha;
+  }
+  if (request.gitRef) {
+    env.UNICI_GIT_REF = request.gitRef;
+  }
+  return env;
 }
 
 export function isRetryableHttpStatus(status: number): boolean {
@@ -134,6 +143,28 @@ function parseCsvList(raw: string | undefined): string[] {
     .filter((entry) => entry.length > 0);
 }
 
+function inferAllowedProjects(config: ProviderConfig): string[] | undefined {
+  const explicit =
+    config.projects.length > 0 ? config.projects : parseCsvList(config.metadata.projects);
+  const normalized = [
+    ...new Set(explicit.map((entry) => entry.trim().toLowerCase()).filter((e) => e.length > 0)),
+  ];
+  if (normalized.length > 0) {
+    return normalized;
+  }
+  if (config.kind === "circleci") {
+    const slug = config.metadata.projectSlug?.trim() ?? "";
+    const lowerSlug = slug.toLowerCase();
+    for (const prefix of ["gh/", "github/"]) {
+      if (lowerSlug.startsWith(prefix)) {
+        const inferred = slug.slice(prefix.length).trim().toLowerCase();
+        return inferred.length > 0 ? [inferred] : undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
 export function createProviderFromServerConfig(
   config: ProviderConfig,
   envLookup: (name: string) => string | undefined,
@@ -151,11 +182,13 @@ export function createProviderFromServerConfig(
     maxTimeoutSec: parseOptionalNumber(config.metadata.maxTimeoutSec, 3600),
     priority: parseOptionalNumber(config.metadata.priority, 100),
   };
+  const allowedProjects = inferAllowedProjects(config);
   const common = {
     id: config.id,
     token,
     trustTier: config.trustTiers,
     capabilities,
+    ...(allowedProjects !== undefined ? { allowedProjects } : {}),
     baseUrl: config.endpoint,
     fetchImpl,
   };

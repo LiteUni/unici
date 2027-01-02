@@ -1,8 +1,10 @@
 import { createReadStream } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { BatchLogReporter, classifyNixFailure, fetchGitHubOidcToken, formatHttpErrorMessage, getActionInput, maxLogChunkBytes, normalizeJobStatus, postJsonWithRetry, readActionState } from "./common-106c946b.mjs";
+import { BatchLogReporter, classifyNixFailure, fetchGitHubOidcToken, formatHttpErrorMessage, getActionInput, maxLogChunkBytes, normalizeJobStatus, postJsonWithRetry, readActionState } from "./common-f08be2bc.mjs";
+import { parseNixEvalJobsOutput } from "./nix-eval-11ef4edc.mjs";
 // action/post.ts
+const maxEventsPerRequest = 100;
 const missingStatusMessage = "Job status not reported (add LiteUni/unici/status with if: always() or set UNICI_JOB_STATUS)";
 const statusSeverity = {
 	succeeded: 0,
@@ -52,10 +54,26 @@ async function defaultOpenLogStream(path) {
 		return null;
 	}
 }
+function classifyPostFailure(tailText) {
+	const classified = classifyNixFailure(tailText);
+	if (classified !== null && classified !== "drv_failed") return classified;
+	const lower = tailText.toLowerCase();
+	if (lower.includes("exceeded the maximum execution time") || lower.includes("exceeded its ") && lower.includes("-minute budget")) return "execution_timeout";
+	return classified;
+}
+async function readOptionalFileText(path, readFileText) {
+	try {
+		return await readFileText(path);
+	} catch (error) {
+		if (isFileNotFoundError(error)) return null;
+		throw error;
+	}
+}
 async function runActionPost(deps = {}) {
 	const env = deps.env ?? process.env;
 	const fetchImpl = deps.fetchImpl ?? fetch;
 	const readState = deps.readState ?? readActionState;
+	const readFileText = deps.readFileText ?? ((path) => readFile(path, "utf8"));
 	const now = deps.now ?? (() => Date.now());
 	const log = deps.log ?? ((message) => console.log(message));
 	const stateFile = env.UNICI_STATE_FILE;
@@ -115,52 +133,111 @@ async function runActionPost(deps = {}) {
 	} catch (error) {
 		deferredError = error;
 	}
-	const failureKind = classifyNixFailure(tailText);
-	const { status, missingStatus } = resolveFinalStatus({
+	const failureKind = classifyPostFailure(tailText);
+	const resolved = resolveFinalStatus({
 		stateStatus: state.finalStatus,
 		envStatus: env.UNICI_JOB_STATUS,
 		inputStatus: getActionInput("job-status", env),
 		failureKind,
 		log
 	});
-	const evalError = status === "succeeded" ? null : missingStatus ? missingStatusMessage : failureKind !== null ? `Job ${status} (${failureKind})` : `Job ${status}`;
+	let status = resolved.status;
+	const { missingStatus } = resolved;
+	let evalError = status === "succeeded" ? null : missingStatus ? missingStatusMessage : failureKind !== null ? `Job ${status} (${failureKind})` : `Job ${status}`;
 	const isJobMode = state.mode === "job" && state.buildId !== void 0;
-	let event = null;
+	const eventsToPost = [];
 	if (isJobMode) {
 		const buildStatus = status === "succeeded" ? "succeeded" : status === "cancelled" ? "cancelled" : "failed_build";
-		event = {
+		const jobEvent = {
 			buildId: state.buildId,
 			status: buildStatus,
 			stream: "system",
 			timestamp: now()
 		};
 		if (status !== "succeeded") {
-			event.failureMessage = evalError;
-			if (failureKind !== null) event.failureKind = failureKind;
+			jobEvent.failureMessage = evalError;
+			if (failureKind !== null) jobEvent.failureKind = failureKind;
 		}
-	} else if (status !== "succeeded" && failureKind !== null) {
-		event = {
-			stream: "system",
-			failureKind,
-			failureMessage: evalError,
-			timestamp: now()
-		};
-		if (state.attemptId !== void 0) event.attemptId = state.attemptId;
+		eventsToPost.push(jobEvent);
+	} else {
+		if (state.builtOutputsFile && state.targetsFile) try {
+			const [rawTargets, rawBuiltOutputs] = await Promise.all([readOptionalFileText(state.targetsFile, readFileText), readOptionalFileText(state.builtOutputsFile, readFileText)]);
+			if (rawTargets !== null && rawBuiltOutputs !== null) {
+				const parsedTargets = parseNixEvalJobsOutput(rawTargets);
+				const builtOutPaths = new Set(rawBuiltOutputs.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("/nix/store/")));
+				const skippedDrvPaths = new Set(state.skipStatusDrvPaths ?? []);
+				const timestamp = now();
+				for (const target of parsedTargets.builds) {
+					if (target.outputs.length === 0 || skippedDrvPaths.has(target.drvPath)) continue;
+					if (target.outputs.every((output) => builtOutPaths.has(output.outPath))) eventsToPost.push({
+						drvPath: target.drvPath,
+						status: "succeeded",
+						stream: "system",
+						timestamp
+					});
+					else {
+						const missStatus = status === "cancelled" ? "cancelled" : "failed_build";
+						const missEvent = {
+							drvPath: target.drvPath,
+							status: missStatus,
+							stream: "system",
+							timestamp
+						};
+						if (missStatus === "failed_build") {
+							if (status === "succeeded") {
+								status = "failed";
+								evalError ??= `Missing realised output(s) for ${target.attrPath}`;
+							}
+							if (failureKind !== null) {
+								missEvent.failureKind = failureKind;
+								missEvent.failureMessage = evalError;
+							} else missEvent.failureMessage = `Missing realised output(s) for ${target.attrPath}`;
+						}
+						eventsToPost.push(missEvent);
+					}
+				}
+			}
+		} catch (error) {
+			if (deferredError === null) deferredError = error;
+		}
+		if (status !== "succeeded" && failureKind !== null) {
+			const evalFailureEvent = {
+				stream: "system",
+				failureKind,
+				failureMessage: evalError,
+				timestamp: now()
+			};
+			if (state.attemptId !== void 0) evalFailureEvent.attemptId = state.attemptId;
+			eventsToPost.push(evalFailureEvent);
+		}
 	}
-	if (event !== null) try {
-		const eventResponse = await postJsonWithRetry({
-			url: `${state.serverUrl}/api/v1/ingest/events`,
-			bearerToken: oidcToken,
-			body: {
-				evaluationId: state.evaluationId,
-				events: [event]
-			},
-			fetchImpl,
-			sleep: deps.sleep
-		});
-		if (!eventResponse.ok) throw new Error(await formatHttpErrorMessage("POST /api/v1/ingest/events failed", eventResponse));
-	} catch (error) {
-		if (deferredError === null) deferredError = error;
+	for (let offset = 0; offset < eventsToPost.length; offset += maxEventsPerRequest) {
+		const batch = eventsToPost.slice(offset, offset + maxEventsPerRequest);
+		try {
+			const eventResponse = await postJsonWithRetry({
+				url: `${state.serverUrl}/api/v1/ingest/events`,
+				bearerToken: oidcToken,
+				body: {
+					evaluationId: state.evaluationId,
+					events: batch
+				},
+				fetchImpl,
+				sleep: deps.sleep
+			});
+			if (!eventResponse.ok) throw new Error(await formatHttpErrorMessage("POST /api/v1/ingest/events failed", eventResponse));
+		} catch (error) {
+			if (deferredError === null) deferredError = error;
+		}
+	}
+	if (state.finalize === false && status === "succeeded") {
+		if (deferredError !== null) throw deferredError;
+		log(`unici keeping evaluation ${state.evaluationId} open for downstream build jobs`);
+		return {
+			skipped: false,
+			evaluationId: state.evaluationId,
+			status,
+			failureKind
+		};
 	}
 	const completeResponse = await postJsonWithRetry({
 		url: `${state.serverUrl}/api/v1/ingest/complete`,

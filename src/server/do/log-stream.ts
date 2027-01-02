@@ -1,6 +1,52 @@
 import * as v from "valibot";
+import { decodeBase64, encodeBase64 } from "../../shared/encoding.ts";
 import type { SpindleLogFrame } from "../../shared/protocol.ts";
 import { spindleLogFrameSchema } from "../../shared/protocol.ts";
+import { encodeAtprotoEventFrame } from "../crypto/cbor.ts";
+
+const allowedResponseProtocols = new Set(["tangled.token"]);
+const defaultCborWorkflow = "nix-flake";
+
+export function encodeSpindleLogFrameToCbor(
+  frame: SpindleLogFrame,
+  defaults?: { workflow?: string; step?: number },
+): Uint8Array<ArrayBuffer> {
+  const workflow = frame.workflow ?? defaults?.workflow ?? defaultCborWorkflow;
+  const step = frame.step ?? defaults?.step ?? 0;
+  if (frame.type === "data") {
+    return encodeAtprotoEventFrame(
+      { op: 1, t: "#data" },
+      {
+        workflow,
+        step,
+        content: frame.chunk,
+        time: new Date(frame.timestamp ?? Date.now()).toISOString(),
+      },
+    );
+  }
+  if (frame.state === "error") {
+    return encodeAtprotoEventFrame(
+      { op: -1 },
+      {
+        error: "StreamError",
+        message: frame.message ?? "stream error",
+      },
+    );
+  }
+  const isEnd = frame.state === "eof";
+  return encodeAtprotoEventFrame(
+    { op: 1, t: "#control" },
+    {
+      workflow,
+      step,
+      status: isEnd ? "end" : "start",
+      kind: "system",
+      ...(frame.message !== undefined ? { content: frame.message } : {}),
+      ...(isEnd && frame.outcome !== undefined ? { outcome: frame.outcome } : {}),
+      time: new Date().toISOString(),
+    },
+  );
+}
 
 export interface LogStreamHub {
   broadcast(channelKey: string, frame: SpindleLogFrame): Promise<void>;
@@ -9,6 +55,7 @@ export interface LogStreamHub {
 }
 
 export type LogStreamSubscriber = (frame: SpindleLogFrame) => void;
+export type LogStreamBinarySubscriber = (bytes: Uint8Array<ArrayBuffer>) => void;
 export type LogStreamCloseHandler = (reason?: string) => void;
 
 export interface LogStreamUpgradeParams {
@@ -16,13 +63,18 @@ export interface LogStreamUpgradeParams {
   channelKey: string;
   evaluationId: string;
   backfillFrames: readonly SpindleLogFrame[];
+  backfillBinaryFrames?: readonly Uint8Array[];
+  lastBackfillCursor?: number;
+  readMissedChunks?: (afterCursor: number) => Promise<Uint8Array<ArrayBuffer>[]>;
+  responseProtocol?: string;
   isTerminal: boolean;
 }
 
 export type LogStreamUpgradeHandler = (params: LogStreamUpgradeParams) => Promise<Response>;
 
 interface MemorySubscriber {
-  onFrame: LogStreamSubscriber;
+  onFrame?: LogStreamSubscriber | undefined;
+  onBinary?: LogStreamBinarySubscriber | undefined;
   onClose?: LogStreamCloseHandler | undefined;
 }
 
@@ -35,12 +87,23 @@ export class InMemoryLogStreamHub implements LogStreamHub {
     onFrame: LogStreamSubscriber,
     onClose?: LogStreamCloseHandler,
   ): () => void {
+    return this.addSubscriber(channelKey, { onFrame, onClose });
+  }
+
+  subscribeBinary(
+    channelKey: string,
+    onBinary: LogStreamBinarySubscriber,
+    onClose?: LogStreamCloseHandler,
+  ): () => void {
+    return this.addSubscriber(channelKey, { onBinary, onClose });
+  }
+
+  private addSubscriber(channelKey: string, entry: MemorySubscriber): () => void {
     let subscribers = this.channels.get(channelKey);
     if (!subscribers) {
       subscribers = new Set<MemorySubscriber>();
       this.channels.set(channelKey, subscribers);
     }
-    const entry: MemorySubscriber = { onFrame, onClose };
     subscribers.add(entry);
     return () => {
       const current = this.channels.get(channelKey);
@@ -63,10 +126,17 @@ export class InMemoryLogStreamHub implements LogStreamHub {
     if (!subscribers || frames.length === 0) {
       return;
     }
+    let encoded: Uint8Array<ArrayBuffer>[] | null = null;
     for (const entry of subscribers) {
-      for (const frame of frames) {
+      if (entry.onBinary) {
+        encoded ??= frames.map((frame) => encodeSpindleLogFrameToCbor(frame));
+      }
+      for (let i = 0; i < frames.length; i += 1) {
         try {
-          entry.onFrame(frame);
+          entry.onFrame?.(frames[i]!);
+          if (entry.onBinary && encoded) {
+            entry.onBinary(encoded[i]!);
+          }
         } catch {
           subscribers.delete(entry);
           break;
@@ -88,9 +158,11 @@ export class InMemoryLogStreamHub implements LogStreamHub {
       reason === undefined
         ? { type: "control", state: "eof" }
         : { type: "control", state: "eof", message: reason };
+    const encodedEof = encodeSpindleLogFrameToCbor(eofFrame);
     for (const entry of subscribers) {
       try {
-        entry.onFrame(eofFrame);
+        entry.onFrame?.(eofFrame);
+        entry.onBinary?.(encodedEof);
       } catch {
         // Ignore broken listeners while draining channel close
       }
@@ -108,7 +180,7 @@ export class InMemoryLogStreamHub implements LogStreamHub {
 }
 
 export interface WebSocketLike {
-  send(data: string): void;
+  send(data: string | Uint8Array): void;
   close(code?: number, reason?: string): void;
 }
 
@@ -135,7 +207,7 @@ export interface DurableObjectNamespaceLike {
 export interface LogStreamRuntime {
   createWebSocketPair?: () => { 0: WebSocketLike; 1: WebSocketLike };
   createAutoResponsePair?: (request: string, response: string) => WebSocketRequestResponsePairLike;
-  createUpgradeResponse?: (clientSocket: WebSocketLike) => Response;
+  createUpgradeResponse?: (clientSocket: WebSocketLike, responseProtocol?: string) => Response;
 }
 
 const channelSchema = v.pipe(v.string(), v.minLength(1), v.maxLength(256));
@@ -146,6 +218,7 @@ const publishPayloadSchema = v.object({
   targetTag: v.optional(channelSchema),
   frame: v.optional(spindleLogFrameSchema),
   frames: v.optional(v.array(spindleLogFrameSchema)),
+  binaryFramesBase64: v.optional(v.array(v.string())),
 });
 
 const closePayloadSchema = v.object({
@@ -166,11 +239,18 @@ function defaultCreateAutoResponsePair(
   return new WebSocketRequestResponsePair(request, response);
 }
 
-function defaultCreateUpgradeResponse(clientSocket: WebSocketLike): Response {
-  return new Response(null, {
+function defaultCreateUpgradeResponse(
+  clientSocket: WebSocketLike,
+  responseProtocol?: string,
+): Response {
+  const init: ResponseInit & { webSocket: WebSocket } = {
     status: 101,
     webSocket: clientSocket as WebSocket,
-  } as ResponseInit);
+  };
+  if (responseProtocol !== undefined) {
+    init.headers = { "Sec-WebSocket-Protocol": responseProtocol };
+  }
+  return new Response(null, init);
 }
 
 function isWebSocketUpgrade(request: Request): boolean {
@@ -197,11 +277,21 @@ function jsonError(
   return Response.json({ error, message }, { status, headers });
 }
 
+export function normalizeResponseProtocol(raw: string | null | undefined): string | undefined {
+  if (!raw || !allowedResponseProtocols.has(raw)) {
+    return undefined;
+  }
+  return raw;
+}
+
 // Implements Cloudflare WebSocket Hibernation without top-level cloudflare:workers import so Node tests can run directly
 export class LogStreamDO {
   private readonly ctx: DurableObjectStateLike;
   private readonly createWebSocketPair: () => { 0: WebSocketLike; 1: WebSocketLike };
-  private readonly createUpgradeResponse: (clientSocket: WebSocketLike) => Response;
+  private readonly createUpgradeResponse: (
+    clientSocket: WebSocketLike,
+    responseProtocol?: string,
+  ) => Response;
 
   constructor(ctx: DurableObjectStateLike, _env?: unknown, runtime?: LogStreamRuntime) {
     this.ctx = ctx;
@@ -258,11 +348,12 @@ export class LogStreamDO {
         upgrade: "websocket",
       });
     }
+    const responseProtocol = normalizeResponseProtocol(url.searchParams.get("protocol"));
     const pair = this.createWebSocketPair();
     const client = pair[0];
     const server = pair[1];
     this.ctx.acceptWebSocket(server, tags);
-    return this.createUpgradeResponse(client);
+    return this.createUpgradeResponse(client, responseProtocol);
   }
 
   private async handlePublish(request: Request): Promise<Response> {
@@ -280,19 +371,33 @@ export class LogStreamDO {
         parsed.issues[0]?.message ?? "Invalid publish payload",
       );
     }
-    const frames: SpindleLogFrame[] = [];
+    const serialized: Uint8Array<ArrayBuffer>[] = [];
+    if (parsed.output.binaryFramesBase64 !== undefined) {
+      for (const encoded of parsed.output.binaryFramesBase64) {
+        try {
+          serialized.push(decodeBase64(encoded));
+        } catch {
+          return jsonError(400, "InvalidRequest", "Invalid base64 entry in binaryFramesBase64");
+        }
+      }
+    }
     if (parsed.output.frame !== undefined) {
-      frames.push(parsed.output.frame);
+      serialized.push(encodeSpindleLogFrameToCbor(parsed.output.frame));
     }
     if (parsed.output.frames !== undefined) {
-      frames.push(...parsed.output.frames);
+      for (const frame of parsed.output.frames) {
+        serialized.push(encodeSpindleLogFrameToCbor(frame));
+      }
     }
-    if (frames.length === 0) {
-      return jsonError(400, "InvalidRequest", "Provide 'frame' or non-empty 'frames'");
+    if (serialized.length === 0) {
+      return jsonError(
+        400,
+        "InvalidRequest",
+        "Provide 'frame', non-empty 'frames', or 'binaryFramesBase64'",
+      );
     }
     const targetTag = parsed.output.targetTag ?? parsed.output.channel;
     const sockets = this.ctx.getWebSockets(targetTag);
-    const serialized = frames.map((frame) => JSON.stringify(frame));
     let delivered = 0;
     let failed = 0;
 
@@ -329,7 +434,7 @@ export class LogStreamDO {
       parsed.output.reason === undefined
         ? { type: "control", state: "eof" }
         : { type: "control", state: "eof", message: parsed.output.reason };
-    const serializedEof = emitEof ? JSON.stringify(eofFrame) : null;
+    const serializedEof = emitEof ? encodeSpindleLogFrameToCbor(eofFrame) : null;
     let closed = 0;
     let failed = 0;
 
@@ -391,6 +496,30 @@ function splitFramesByByteBudget(
   return batches;
 }
 
+function splitBinaryFramesByByteBudget(
+  frames: readonly Uint8Array[],
+  maxBytes: number,
+): string[][] {
+  const batches: string[][] = [];
+  let current: string[] = [];
+  let currentBytes = 0;
+  for (const frame of frames) {
+    const encoded = encodeBase64(frame);
+    const frameBytes = encoded.length + 3;
+    if (current.length > 0 && currentBytes + frameBytes > maxBytes) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(encoded);
+    currentBytes += frameBytes;
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
+
 export function createDurableObjectLogStreamHub(
   namespace: DurableObjectNamespaceLike,
 ): LogStreamHub {
@@ -439,13 +568,26 @@ export function createDurableObjectLogStreamHub(
 export function createDurableObjectLogStreamUpgrade(
   namespace: DurableObjectNamespaceLike,
 ): LogStreamUpgradeHandler {
-  return async ({ request, channelKey, backfillFrames, isTerminal }) => {
+  return async ({
+    request,
+    channelKey,
+    backfillFrames,
+    backfillBinaryFrames,
+    lastBackfillCursor,
+    readMissedChunks,
+    responseProtocol,
+    isTerminal,
+  }) => {
     const subscriberId = crypto.randomUUID();
     const targetTag = `${subscriberTagPrefix}${subscriberId}`;
     const stub = namespace.get(namespace.idFromName(channelKey));
     const subscribeUrl = new URL("https://log-stream.internal/subscribe");
     subscribeUrl.searchParams.set("channel", channelKey);
     subscribeUrl.searchParams.set("subscriber", subscriberId);
+    const safeProtocol = normalizeResponseProtocol(responseProtocol);
+    if (safeProtocol !== undefined) {
+      subscribeUrl.searchParams.set("protocol", safeProtocol);
+    }
 
     const upgradeResponse = await stub.fetch(subscribeUrl.toString(), {
       method: "GET",
@@ -458,24 +600,64 @@ export function createDurableObjectLogStreamUpgrade(
     }
 
     // Target only this subscriber tag and bound each DO POST so large backfills never duplicate or spike memory
-    for (const batch of splitFramesByByteBudget(backfillFrames, maxBackfillBatchBytes)) {
-      const publishResponse = await stub.fetch("https://log-stream.internal/publish", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          channel: channelKey,
-          targetTag,
-          frames: batch,
-        }),
-      });
-      if (!publishResponse.ok) {
-        throw new Error(`LogStreamDO backfill failed with HTTP ${publishResponse.status}`);
+    if (backfillBinaryFrames !== undefined) {
+      for (const batch of splitBinaryFramesByByteBudget(
+        backfillBinaryFrames,
+        maxBackfillBatchBytes,
+      )) {
+        const publishResponse = await stub.fetch("https://log-stream.internal/publish", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            channel: channelKey,
+            targetTag,
+            binaryFramesBase64: batch,
+          }),
+        });
+        if (!publishResponse.ok) {
+          throw new Error(`LogStreamDO backfill failed with HTTP ${publishResponse.status}`);
+        }
+      }
+    } else {
+      for (const batch of splitFramesByByteBudget(backfillFrames, maxBackfillBatchBytes)) {
+        const publishResponse = await stub.fetch("https://log-stream.internal/publish", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            channel: channelKey,
+            targetTag,
+            frames: batch,
+          }),
+        });
+        if (!publishResponse.ok) {
+          throw new Error(`LogStreamDO backfill failed with HTTP ${publishResponse.status}`);
+        }
+      }
+    }
+
+    if (!isTerminal && readMissedChunks && lastBackfillCursor !== undefined) {
+      const missedFrames = await readMissedChunks(lastBackfillCursor);
+      for (const batch of splitBinaryFramesByByteBudget(missedFrames, maxBackfillBatchBytes)) {
+        const publishResponse = await stub.fetch("https://log-stream.internal/publish", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            channel: channelKey,
+            targetTag,
+            binaryFramesBase64: batch,
+          }),
+        });
+        if (!publishResponse.ok) {
+          throw new Error(`LogStreamDO tail backfill failed with HTTP ${publishResponse.status}`);
+        }
       }
     }
 
     if (isTerminal) {
       const lastFrame = backfillFrames[backfillFrames.length - 1];
-      const alreadyHasEof = lastFrame?.type === "control" && lastFrame.state === "eof";
+      const alreadyHasEof =
+        backfillBinaryFrames !== undefined ||
+        (lastFrame?.type === "control" && lastFrame.state === "eof");
       await stub.fetch("https://log-stream.internal/close", {
         method: "POST",
         headers: { "content-type": "application/json" },

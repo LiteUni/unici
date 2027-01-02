@@ -6,6 +6,7 @@ export type IngestPlanBuild = v.InferOutput<typeof ingestPlanBuildSchema>;
 const nixEvalJobSchema = v.looseObject({
   attr: v.optional(v.string()),
   attrPath: v.optional(v.union([v.string(), v.array(v.string())])),
+  outputName: v.optional(v.string()),
   system: v.optional(v.string()),
   drvPath: v.optional(v.string()),
   outputPath: v.optional(v.string()),
@@ -56,6 +57,8 @@ function convertEvalJob(job: NixEvalJob, result: ParsedNixEvalJobs): void {
   }
   const drvPath =
     typeof job.drvPath === "string" && job.drvPath.length > 0 ? job.drvPath : outputPath;
+  const outputName =
+    typeof job.outputName === "string" && job.outputName.length > 0 ? job.outputName : "out";
   const outputs =
     job.outputs !== undefined
       ? Object.entries(job.outputs).map(([name, outPath]) => ({
@@ -63,7 +66,7 @@ function convertEvalJob(job: NixEvalJob, result: ParsedNixEvalJobs): void {
           outPath,
         }))
       : outputPath !== null
-        ? [{ name: "out", outPath: outputPath }]
+        ? [{ name: outputName, outPath: outputPath }]
         : null;
   if (attrPath.length === 0 || !job.system || !drvPath || !job.name || outputs === null) {
     throw new Error(`Invalid nix-eval-jobs entry for "${attrPath || "<unknown>"}"`);
@@ -96,6 +99,87 @@ function parseSingleEvalObject(entry: unknown, result: ParsedNixEvalJobs): void 
   convertEvalJob(jobParsed.output, result);
 }
 
+function mergeBuildsByDrvPath(builds: readonly IngestPlanBuild[]): IngestPlanBuild[] {
+  const merged = new Map<
+    string,
+    {
+      build: IngestPlanBuild;
+      depSet: Set<string>;
+      outputKeys: Set<string>;
+    }
+  >();
+  for (const build of builds) {
+    let entry = merged.get(build.drvPath);
+    if (!entry) {
+      entry = {
+        build: { ...build, dependsOnDrvPaths: [], outputs: [] },
+        depSet: new Set<string>(),
+        outputKeys: new Set<string>(),
+      };
+      merged.set(build.drvPath, entry);
+    } else {
+      entry.build.isCached = entry.build.isCached && build.isCached;
+      entry.build.priority = Math.min(entry.build.priority, build.priority);
+    }
+    for (const dep of build.dependsOnDrvPaths) {
+      if (dep !== build.drvPath && !entry.depSet.has(dep)) {
+        entry.depSet.add(dep);
+        entry.build.dependsOnDrvPaths.push(dep);
+      }
+    }
+    for (const output of build.outputs) {
+      const key = `${output.name}\0${output.outPath}`;
+      if (!entry.outputKeys.has(key)) {
+        entry.outputKeys.add(key);
+        entry.build.outputs.push(output);
+      }
+    }
+  }
+  return [...merged.values()].map((entry) => entry.build);
+}
+
+export function applyScheduledTargetsOverlay(
+  candidates: readonly IngestPlanBuild[],
+  scheduled: readonly IngestPlanBuild[],
+): IngestPlanBuild[] {
+  const scheduledDrvPaths = new Set<string>();
+  const scheduledOutPaths = new Set<string>();
+  for (const entry of scheduled) {
+    scheduledDrvPaths.add(entry.drvPath);
+    for (const output of entry.outputs) {
+      scheduledOutPaths.add(output.outPath);
+    }
+  }
+  const seenDrvPaths = new Set<string>();
+  const seenOutPaths = new Set<string>();
+  const result: IngestPlanBuild[] = [];
+  for (const candidate of candidates) {
+    seenDrvPaths.add(candidate.drvPath);
+    let isScheduled = scheduledDrvPaths.has(candidate.drvPath);
+    for (const output of candidate.outputs) {
+      seenOutPaths.add(output.outPath);
+      if (scheduledOutPaths.has(output.outPath)) {
+        isScheduled = true;
+      }
+    }
+    result.push({ ...candidate, isCached: !isScheduled });
+  }
+  for (const entry of scheduled) {
+    const alreadyPresent =
+      seenDrvPaths.has(entry.drvPath) ||
+      entry.outputs.some((output) => seenOutPaths.has(output.outPath));
+    if (alreadyPresent) {
+      continue;
+    }
+    seenDrvPaths.add(entry.drvPath);
+    for (const output of entry.outputs) {
+      seenOutPaths.add(output.outPath);
+    }
+    result.push({ ...entry, isCached: false });
+  }
+  return result;
+}
+
 export function parseNixEvalJobsOutput(raw: string): ParsedNixEvalJobs {
   const trimmed = raw.trim();
   const result: ParsedNixEvalJobs = { builds: [], errors: [] };
@@ -110,15 +194,15 @@ export function parseNixEvalJobsOutput(raw: string): ParsedNixEvalJobs {
     for (const entry of decoded) {
       parseSingleEvalObject(entry, result);
     }
-    return result;
-  }
-  for (const line of trimmed.split("\n")) {
-    const lineTrimmed = line.trim();
-    if (lineTrimmed.length === 0) {
-      continue;
+  } else {
+    for (const line of trimmed.split("\n")) {
+      const lineTrimmed = line.trim();
+      if (lineTrimmed.length === 0) {
+        continue;
+      }
+      const decoded: unknown = JSON.parse(lineTrimmed);
+      parseSingleEvalObject(decoded, result);
     }
-    const decoded: unknown = JSON.parse(lineTrimmed);
-    parseSingleEvalObject(decoded, result);
   }
-  return result;
+  return { builds: mergeBuildsByDrvPath(result.builds), errors: result.errors };
 }

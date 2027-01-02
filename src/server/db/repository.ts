@@ -17,6 +17,7 @@ import type {
 } from "../../shared/protocol.ts";
 import { terminalBuildStatuses } from "../../shared/protocol.ts";
 import { encodeUtf8 } from "../../shared/encoding.ts";
+import { isAsciiDigits, maxHydraNumericId, toHydraNumericId } from "../../shared/hydra-id.ts";
 import type { SqlDatabase, SqlStatement } from "./database.ts";
 
 interface ProjectRow {
@@ -30,6 +31,8 @@ interface ProjectRow {
   visibility: Visibility;
   enabled: number;
   knot_did: string | null;
+  repo_did: string | null;
+  default_branch_confirmed: number;
   created_at: number;
   updated_at: number;
 }
@@ -58,6 +61,8 @@ interface EvaluationRow {
   run_seq: number;
   git_ref: string | null;
   flake_ref: string | null;
+  flake_lock: string | null;
+  hydra_id: number | null;
   status: EvaluationStatus;
   trust_tier: TrustTier;
   eval_error: string | null;
@@ -92,6 +97,7 @@ interface BuildRow {
   system: string;
   drv_path: string;
   nix_name: string;
+  hydra_id: number | null;
   status: BuildStatus;
   trust_tier: TrustTier;
   priority: number;
@@ -159,6 +165,24 @@ interface ProviderCooldownRow {
   reason: string | null;
   cooldown_until: number;
   updated_at: number;
+}
+
+interface SpindleSecretRow {
+  repo_did: string;
+  secret_key: string;
+  ciphertext: Uint8Array | ArrayBuffer | number[];
+  iv: Uint8Array | ArrayBuffer | number[];
+  created_by: string;
+  created_at: number;
+}
+
+export interface SpindleSecretRecord {
+  repoDid: string;
+  key: string;
+  ciphertext: Uint8Array;
+  iv: Uint8Array;
+  createdBy: string;
+  createdAt: number;
 }
 
 export interface LogChunkRecord {
@@ -320,6 +344,8 @@ function mapProject(row: ProjectRow): Project {
     visibility: row.visibility,
     enabled: row.enabled === 1,
     knotDid: row.knot_did,
+    repoDid: row.repo_did,
+    defaultBranchConfirmed: row.default_branch_confirmed === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -352,6 +378,8 @@ function mapEvaluation(row: EvaluationRow): Evaluation {
     runSeq: row.run_seq,
     gitRef: row.git_ref,
     flakeRef: row.flake_ref,
+    flakeLock: row.flake_lock,
+    hydraId: row.hydra_id,
     status: row.status,
     trustTier: row.trust_tier,
     evalError: row.eval_error,
@@ -410,6 +438,7 @@ function mapBuild(row: BuildRow, outputs: BuildOutput[]): Build {
     system: row.system,
     drvPath: row.drv_path,
     nixName: row.nix_name,
+    hydraId: row.hydra_id,
     status: row.status,
     trustTier: row.trust_tier,
     priority: row.priority,
@@ -458,16 +487,30 @@ function mapResourceLedger(row: ResourceLedgerRow): ResourceLedgerEntry {
   };
 }
 
+function toUint8Array(value: Uint8Array | ArrayBuffer | number[]): Uint8Array {
+  return value instanceof Uint8Array ? value : new Uint8Array(value);
+}
+
 function mapLogChunk(row: LogChunkRow): LogChunkRecord {
-  const payload = row.payload instanceof Uint8Array ? row.payload : new Uint8Array(row.payload);
   return {
     id: row.id,
     buildId: row.build_id,
     attemptId: row.attempt_id,
     stream: row.stream,
     encoding: row.encoding,
-    payload,
+    payload: toUint8Array(row.payload),
     byteLength: row.byte_length,
+    createdAt: row.created_at,
+  };
+}
+
+function mapSpindleSecret(row: SpindleSecretRow): SpindleSecretRecord {
+  return {
+    repoDid: row.repo_did,
+    key: row.secret_key,
+    ciphertext: toUint8Array(row.ciphertext),
+    iv: toUint8Array(row.iv),
+    createdBy: row.created_by,
     createdAt: row.created_at,
   };
 }
@@ -514,6 +557,49 @@ export async function upsertProject(db: SqlDatabase, input: UpsertProjectInput):
 export async function getProjectBySlug(db: SqlDatabase, slug: string): Promise<Project | null> {
   const row = await db.first<ProjectRow>("SELECT * FROM projects WHERE slug = ?", [slug]);
   return row ? mapProject(row) : null;
+}
+
+export async function getProjectByRepoDid(
+  db: SqlDatabase,
+  repoDid: string,
+): Promise<Project | null> {
+  const row = await db.first<ProjectRow>("SELECT * FROM projects WHERE repo_did = ?", [repoDid]);
+  return row ? mapProject(row) : null;
+}
+
+export async function bindProjectTangledIdentity(
+  db: SqlDatabase,
+  params: { projectId: string; repoDid: string; knotDid?: string | null },
+): Promise<boolean> {
+  const result = await db.run(
+    `UPDATE projects
+     SET repo_did = ?, knot_did = COALESCE(?, knot_did), updated_at = ?
+     WHERE id = ? AND (repo_did IS NULL OR repo_did = ?)`,
+    [params.repoDid, params.knotDid ?? null, Date.now(), params.projectId, params.repoDid],
+  );
+  return result.changes === 1;
+}
+
+export async function updateProjectDefaultBranch(
+  db: SqlDatabase,
+  params: { projectId: string; defaultBranch: string; confirmed: boolean },
+): Promise<void> {
+  const now = Date.now();
+  if (params.confirmed) {
+    await db.run(
+      `UPDATE projects
+       SET default_branch = ?, default_branch_confirmed = 1, updated_at = ?
+       WHERE id = ?`,
+      [params.defaultBranch, now, params.projectId],
+    );
+    return;
+  }
+  await db.run(
+    `UPDATE projects
+     SET default_branch = ?, updated_at = ?
+     WHERE id = ? AND default_branch_confirmed = 0`,
+    [params.defaultBranch, now, params.projectId],
+  );
 }
 
 export async function listProjects(db: SqlDatabase): Promise<Project[]> {
@@ -607,8 +693,8 @@ export async function findOrCreateEvaluation(
     const insertResult = await db.run(
       `INSERT OR IGNORE INTO evaluations (
         id, project_id, jobset_id, commit_sha, run_seq, git_ref, flake_ref,
-        status, trust_tier, started_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+        hydra_id, status, trust_tier, started_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
       [
         id,
         input.projectId,
@@ -617,6 +703,7 @@ export async function findOrCreateEvaluation(
         nextSeq,
         input.gitRef ?? null,
         input.flakeRef ?? null,
+        toHydraNumericId(id),
         input.trustTier ?? "trusted_only",
         now,
         now,
@@ -818,12 +905,13 @@ export async function upsertBuildPlan(
     groupStatements.push({
       sql: `INSERT INTO builds (
         id, evaluation_id, project_id, jobset_id, attr_path, system, drv_path, nix_name,
-        status, trust_tier, priority, is_cached, depends_on_drv_paths, created_at, updated_at, finished_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        hydra_id, status, trust_tier, priority, is_cached, depends_on_drv_paths, created_at, updated_at, finished_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(evaluation_id, drv_path) DO UPDATE SET
         attr_path = excluded.attr_path,
         system = excluded.system,
         nix_name = excluded.nix_name,
+        hydra_id = COALESCE(builds.hydra_id, excluded.hydra_id),
         status = CASE WHEN builds.status IN ('blocked', 'queued') THEN excluded.status ELSE builds.status END,
         priority = excluded.priority,
         is_cached = excluded.is_cached,
@@ -839,6 +927,7 @@ export async function upsertBuildPlan(
         group.system,
         group.drvPath,
         group.nixName,
+        toHydraNumericId(buildId),
         status,
         group.trustTier,
         group.priority,
@@ -852,19 +941,23 @@ export async function upsertBuildPlan(
 
     for (const output of group.outputs.values()) {
       groupStatements.push({
+        // Resolve builds.id in SQL so concurrent expansions hitting ON CONFLICT keep the persisted FK target
         sql: `INSERT INTO build_outputs (id, build_id, name, out_path, nar_hash, nar_size)
-          VALUES (?, ?, ?, ?, ?, ?)
+          SELECT ?, b.id, ?, ?, ?, ?
+          FROM builds b
+          WHERE b.evaluation_id = ? AND b.drv_path = ?
           ON CONFLICT(build_id, name) DO UPDATE SET
             out_path = excluded.out_path,
             nar_hash = COALESCE(excluded.nar_hash, build_outputs.nar_hash),
             nar_size = COALESCE(excluded.nar_size, build_outputs.nar_size)`,
         params: [
           crypto.randomUUID(),
-          buildId,
           output.name,
           output.outPath,
           output.narHash ?? null,
           output.narSize ?? null,
+          params.evaluationId,
+          group.drvPath,
         ],
       });
     }
@@ -1433,4 +1526,136 @@ export async function setCursor(db: SqlDatabase, name: string, value: string): P
        updated_at = excluded.updated_at`,
     [name, value, Date.now()],
   );
+}
+
+export async function setEvaluationFlakeLock(
+  db: SqlDatabase,
+  evaluationId: string,
+  flakeLock: string | null,
+): Promise<void> {
+  await db.run("UPDATE evaluations SET flake_lock = ? WHERE id = ?", [flakeLock, evaluationId]);
+}
+
+const hydraLegacyScanBatchSize = 500;
+const maxHydraLegacyScanPages = 10;
+
+async function resolveHydraEntityId(
+  db: SqlDatabase,
+  table: "evaluations" | "builds",
+  idOrHydraId: string,
+): Promise<string | null> {
+  if (!isAsciiDigits(idOrHydraId)) {
+    return idOrHydraId;
+  }
+  const numericId = Number(idOrHydraId);
+  if (!Number.isSafeInteger(numericId) || numericId <= 0 || numericId > maxHydraNumericId) {
+    return null;
+  }
+  const indexed = await db.all<{ id: string }>(
+    `SELECT id FROM ${table} WHERE hydra_id = ? LIMIT 2`,
+    [numericId],
+  );
+  if (indexed.length > 1) {
+    throw new Error(`Ambiguous Hydra numeric id ${numericId} in ${table}`);
+  }
+  // Keep scanning legacy NULL rows (bounded) so indexed vs legacy collisions are also detected
+  let matchedId: string | null = indexed[0]?.id ?? null;
+  let matchedLegacy = false;
+  let cursor = "";
+  for (let page = 0; page < maxHydraLegacyScanPages; page += 1) {
+    const legacyRows = await db.all<{ id: string }>(
+      `SELECT id FROM ${table} WHERE hydra_id IS NULL AND id > ? ORDER BY id ASC LIMIT ?`,
+      [cursor, hydraLegacyScanBatchSize],
+    );
+    if (legacyRows.length === 0) {
+      break;
+    }
+    for (const row of legacyRows) {
+      if (toHydraNumericId(row.id) === numericId) {
+        if (matchedId !== null && matchedId !== row.id) {
+          throw new Error(`Ambiguous Hydra numeric id ${numericId} in ${table}`);
+        }
+        matchedId = row.id;
+        matchedLegacy = true;
+      }
+    }
+    if (legacyRows.length < hydraLegacyScanBatchSize) {
+      break;
+    }
+    cursor = legacyRows[legacyRows.length - 1]!.id;
+  }
+  if (matchedId !== null && matchedLegacy) {
+    await db.run(`UPDATE ${table} SET hydra_id = ? WHERE id = ? AND hydra_id IS NULL`, [
+      numericId,
+      matchedId,
+    ]);
+  }
+  return matchedId;
+}
+
+export async function resolveEvaluationId(
+  db: SqlDatabase,
+  idOrHydraId: string,
+): Promise<string | null> {
+  return resolveHydraEntityId(db, "evaluations", idOrHydraId);
+}
+
+export async function resolveBuildId(db: SqlDatabase, idOrHydraId: string): Promise<string | null> {
+  return resolveHydraEntityId(db, "builds", idOrHydraId);
+}
+
+export async function listSpindleSecrets(
+  db: SqlDatabase,
+  repoDid: string,
+): Promise<SpindleSecretRecord[]> {
+  const rows = await db.all<SpindleSecretRow>(
+    `SELECT repo_did, secret_key, ciphertext, iv, created_by, created_at
+     FROM spindle_secrets
+     WHERE repo_did = ?
+     ORDER BY created_at ASC, secret_key ASC`,
+    [repoDid],
+  );
+  return rows.map(mapSpindleSecret);
+}
+
+export async function upsertSpindleSecret(
+  db: SqlDatabase,
+  input: {
+    repoDid: string;
+    key: string;
+    ciphertext: Uint8Array;
+    iv: Uint8Array;
+    createdBy: string;
+    createdAt?: number;
+  },
+): Promise<void> {
+  await db.run(
+    `INSERT INTO spindle_secrets (repo_did, secret_key, ciphertext, iv, created_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(repo_did, secret_key) DO UPDATE SET
+       ciphertext = excluded.ciphertext,
+       iv = excluded.iv,
+       created_by = excluded.created_by,
+       created_at = excluded.created_at`,
+    [
+      input.repoDid,
+      input.key,
+      input.ciphertext,
+      input.iv,
+      input.createdBy,
+      input.createdAt ?? Date.now(),
+    ],
+  );
+}
+
+export async function deleteSpindleSecret(
+  db: SqlDatabase,
+  repoDid: string,
+  key: string,
+): Promise<boolean> {
+  const result = await db.run("DELETE FROM spindle_secrets WHERE repo_did = ? AND secret_key = ?", [
+    repoDid,
+    key,
+  ]);
+  return result.changes > 0;
 }

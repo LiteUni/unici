@@ -1,12 +1,19 @@
 import { describe, expect, it } from "vitest";
+import { decodeAtprotoEventFrame } from "../../../src/server/crypto/cbor.ts";
 import { InMemoryLogStreamHub } from "../../../src/server/do/log-stream.ts";
 import type { SpindleLogFrame } from "../../../src/shared/protocol.ts";
 import { createFakeLogStreamDoHarness } from "./fake-log-stream-do.ts";
+
+function decodeCborFrame(entry: string | Uint8Array) {
+  expect(entry).toBeInstanceOf(Uint8Array);
+  return decodeAtprotoEventFrame(entry as Uint8Array);
+}
 
 describe("InMemoryLogStreamHub", () => {
   it("stitches Attempt #1 and Attempt #2 frames continuously without dropping subscribers", async () => {
     const hub = new InMemoryLogStreamHub();
     const received: SpindleLogFrame[] = [];
+    const binaryReceived: Array<string | Uint8Array> = [];
     const closedReasons: Array<string | undefined> = [];
 
     hub.subscribe(
@@ -14,11 +21,12 @@ describe("InMemoryLogStreamHub", () => {
       (frame) => received.push(frame),
       (reason) => closedReasons.push(reason),
     );
+    hub.subscribeBinary("pipeline:eval-1", (bytes) => binaryReceived.push(bytes));
     hub.subscribe("pipeline:eval-1", () => {
       throw new Error("broken listener");
     });
 
-    expect(hub.subscriberCount("pipeline:eval-1")).toBe(2);
+    expect(hub.subscriberCount("pipeline:eval-1")).toBe(3);
 
     await hub.broadcast("pipeline:eval-1", {
       type: "data",
@@ -26,8 +34,8 @@ describe("InMemoryLogStreamHub", () => {
       stream: "stdout",
       chunk: "attempt-1 line\n",
     });
-    // Broken listener is removed while healthy subscriber remains attached
-    expect(hub.subscriberCount("pipeline:eval-1")).toBe(1);
+    // Broken listener is removed while healthy subscribers remain attached
+    expect(hub.subscriberCount("pipeline:eval-1")).toBe(2);
 
     await hub.broadcast("pipeline:eval-1", {
       type: "data",
@@ -51,6 +59,15 @@ describe("InMemoryLogStreamHub", () => {
       { type: "data", cursor: 3, stream: "stdout", chunk: "attempt-2 line\n" },
       { type: "control", state: "eof", message: "finished" },
     ]);
+    const decodedBinary = binaryReceived.map(decodeCborFrame);
+    expect(decodedBinary.map((frame) => frame.header)).toEqual([
+      { op: 1, t: "#data" },
+      { op: 1, t: "#data" },
+      { op: 1, t: "#data" },
+      { op: 1, t: "#control" },
+    ]);
+    expect(decodedBinary[0]?.body.content).toBe("attempt-1 line\n");
+    expect(decodedBinary[3]?.body).toMatchObject({ status: "end", content: "finished" });
   });
 });
 
@@ -94,7 +111,7 @@ describe("LogStreamDO", () => {
     expect(unknownRoute.status).toBe(404);
   });
 
-  it("delivers non-duplicating backfill to new subscribers, tolerates dead sockets, and handles reserved close codes", async () => {
+  it("delivers binary DAG-CBOR backfill without duplication, echoes allowed subprotocol, tolerates dead sockets, and handles reserved close codes", async () => {
     const harness = createFakeLogStreamDoHarness();
     const { hub, upgrade } = harness;
     const channel = "pipeline:eval-99";
@@ -108,9 +125,11 @@ describe("LogStreamDO", () => {
         { type: "data", cursor: 1, stream: "stdout", chunk: "old-1\n" },
         { type: "control", state: "live", cursor: 1 },
       ],
+      responseProtocol: "tangled.token",
       isTerminal: false,
     });
     expect(firstUpgrade.status).toBe(101);
+    expect(firstUpgrade.headers.get("sec-websocket-protocol")).toBe("tangled.token");
 
     const secondUpgrade = await upgrade({
       request: new Request("https://ci.example.com/logs", { headers: { upgrade: "websocket" } }),
@@ -121,24 +140,28 @@ describe("LogStreamDO", () => {
         { type: "data", cursor: 2, stream: "stdout", chunk: "old-2\n" },
         { type: "control", state: "live", cursor: 2 },
       ],
+      responseProtocol: "untrusted.proto",
       isTerminal: false,
     });
     expect(secondUpgrade.status).toBe(101);
+    expect(secondUpgrade.headers.get("sec-websocket-protocol")).toBeNull();
 
     const entry = harness.getInstance(channel);
     const firstServer = entry.pairs[0]!.server;
     const secondServer = entry.pairs[1]!.server;
 
-    expect(firstServer.sent.map((line) => JSON.parse(line))).toEqual([
-      { type: "control", state: "backfill" },
-      { type: "data", cursor: 1, stream: "stdout", chunk: "old-1\n" },
-      { type: "control", state: "live", cursor: 1 },
+    const firstFrames = firstServer.sent.map(decodeCborFrame);
+    expect(firstFrames.map((frame) => frame.header)).toEqual([
+      { op: 1, t: "#control" },
+      { op: 1, t: "#data" },
+      { op: 1, t: "#control" },
     ]);
-    expect(secondServer.sent.map((line) => JSON.parse(line))).toEqual([
-      { type: "control", state: "backfill" },
-      { type: "data", cursor: 2, stream: "stdout", chunk: "old-2\n" },
-      { type: "control", state: "live", cursor: 2 },
-    ]);
+    expect(firstFrames[0]?.body).toMatchObject({ status: "start", kind: "system" });
+    expect(firstFrames[1]?.body.content).toBe("old-1\n");
+    expect(firstFrames[2]?.body).toMatchObject({ status: "start", kind: "system" });
+
+    const secondFrames = secondServer.sent.map(decodeCborFrame);
+    expect(secondFrames[1]?.body.content).toBe("old-2\n");
 
     firstServer.failOnSend = true;
     await hub.broadcast(channel, {
@@ -148,12 +171,9 @@ describe("LogStreamDO", () => {
       chunk: "attempt-2-live\n",
     });
     expect(firstServer.closes).toEqual([{ code: 1011, reason: "send failed" }]);
-    expect(JSON.parse(secondServer.sent[secondServer.sent.length - 1]!)).toEqual({
-      type: "data",
-      cursor: 3,
-      stream: "stdout",
-      chunk: "attempt-2-live\n",
-    });
+    const liveFrame = decodeCborFrame(secondServer.sent[secondServer.sent.length - 1]!);
+    expect(liveFrame.header).toEqual({ op: 1, t: "#data" });
+    expect(liveFrame.body.content).toBe("attempt-2-live\n");
 
     await entry.doInstance.webSocketClose(secondServer, 1006, "abnormal", false);
     expect(secondServer.closes[0]).toEqual({ code: 1000, reason: "abnormal" });
@@ -164,11 +184,14 @@ describe("LogStreamDO", () => {
     ).resolves.toBeUndefined();
 
     await hub.closeChannel(channel, "done");
-    expect(JSON.parse(secondServer.sent[secondServer.sent.length - 1]!)).toEqual({
-      type: "control",
-      state: "eof",
-      message: "done",
+    const eofFrame = decodeCborFrame(secondServer.sent[secondServer.sent.length - 1]!);
+    expect(eofFrame.header).toEqual({ op: 1, t: "#control" });
+    expect(eofFrame.body).toMatchObject({
+      status: "end",
+      kind: "system",
+      content: "done",
     });
+    expect(eofFrame.body).not.toHaveProperty("outcome");
   });
 
   it("closes terminal subscriber immediately after backfill without emitting duplicate eof", async () => {
@@ -189,11 +212,15 @@ describe("LogStreamDO", () => {
     });
     expect(response.status).toBe(101);
     const server = harness.getInstance(channel).pairs[0]!.server;
-    expect(server.sent.map((raw) => JSON.parse(raw))).toEqual([
-      { type: "control", state: "backfill" },
-      { type: "data", cursor: 10, stream: "stdout", chunk: "complete\n" },
-      { type: "control", state: "eof", cursor: 10 },
+    const frames = server.sent.map(decodeCborFrame);
+    expect(frames.map((frame) => frame.header)).toEqual([
+      { op: 1, t: "#control" },
+      { op: 1, t: "#data" },
+      { op: 1, t: "#control" },
     ]);
+    expect(frames[1]?.body.content).toBe("complete\n");
+    expect(frames[2]?.body).toMatchObject({ status: "end" });
+    expect(frames[2]?.body).not.toHaveProperty("outcome");
     expect(server.closes).toEqual([{ code: 1000, reason: "pipeline finished" }]);
   });
 });

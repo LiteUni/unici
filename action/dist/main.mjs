@@ -3,96 +3,18 @@ import { access, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { actionModeSchema, appendGithubKeyValues, array, boolean, fetchGitHubOidcToken, formatHttpErrorMessage, getActionInput, inferJobsetName, inferPrNumber, inferRunnerSystem, inferTrustTier, ingestPlanBuildSchema, looseObject, minLength, normalizeHttpUrl, optional, parse, pipe, postJsonWithRetry, record, safeParse, splitListInput, string, union, writeActionState } from "./common-106c946b.mjs";
-// src/shared/nix-eval.ts
-const nixEvalJobSchema = looseObject({
-	attr: optional(string()),
-	attrPath: optional(union([string(), array(string())])),
-	system: optional(string()),
-	drvPath: optional(string()),
-	outputPath: optional(string()),
-	name: optional(string()),
-	outputs: optional(record(string(), string())),
-	isCached: optional(boolean()),
-	cacheStatus: optional(string()),
-	constituents: optional(array(string())),
-	error: optional(string())
-});
-function resolveAttrPath(job, hasOutputPath) {
-	if (typeof job.attr === "string" && job.attr.length > 0) return job.attr;
-	if (typeof job.attrPath === "string" && job.attrPath.length > 0) return job.attrPath;
-	if (Array.isArray(job.attrPath) && job.attrPath.length > 0) return job.attrPath.join(".");
-	if (hasOutputPath && typeof job.name === "string" && job.name.length > 0) return job.name;
-	return "";
-}
-function convertEvalJob(job, result) {
-	const outputPath = typeof job.outputPath === "string" && job.outputPath.length > 0 ? job.outputPath : null;
-	const attrPath = resolveAttrPath(job, outputPath !== null);
-	if (typeof job.error === "string" && job.error.length > 0) {
-		result.errors.push({
-			attrPath: attrPath || "<unknown>",
-			error: job.error
-		});
-		return;
-	}
-	const drvPath = typeof job.drvPath === "string" && job.drvPath.length > 0 ? job.drvPath : outputPath;
-	const outputs = job.outputs !== void 0 ? Object.entries(job.outputs).map(([name, outPath]) => ({
-		name,
-		outPath
-	})) : outputPath !== null ? [{
-		name: "out",
-		outPath: outputPath
-	}] : null;
-	if (attrPath.length === 0 || !job.system || !drvPath || !job.name || outputs === null) throw new Error(`Invalid nix-eval-jobs entry for "${attrPath || "<unknown>"}"`);
-	const isCached = job.isCached ?? job.cacheStatus === "cached";
-	result.builds.push({
-		attrPath,
-		system: job.system,
-		drvPath,
-		nixName: job.name,
-		isCached,
-		priority: 100,
-		dependsOnDrvPaths: job.constituents ?? [],
-		outputs
-	});
-}
-function parseSingleEvalObject(entry, result) {
-	const planParsed = safeParse(ingestPlanBuildSchema, entry);
-	if (planParsed.success) {
-		result.builds.push(planParsed.output);
-		return;
-	}
-	const jobParsed = safeParse(nixEvalJobSchema, entry);
-	if (!jobParsed.success) throw new Error(`Invalid evaluation target entry: ${jobParsed.issues[0]?.message ?? "unexpected shape"}`);
-	convertEvalJob(jobParsed.output, result);
-}
-function parseNixEvalJobsOutput(raw) {
-	const trimmed = raw.trim();
-	const result = {
-		builds: [],
-		errors: []
-	};
-	if (trimmed.length === 0) return result;
-	if (trimmed.startsWith("[")) {
-		const decoded = JSON.parse(trimmed);
-		if (!Array.isArray(decoded)) throw new Error("Expected JSON array for evaluation targets");
-		for (const entry of decoded) parseSingleEvalObject(entry, result);
-		return result;
-	}
-	for (const line of trimmed.split("\n")) {
-		const lineTrimmed = line.trim();
-		if (lineTrimmed.length === 0) continue;
-		parseSingleEvalObject(JSON.parse(lineTrimmed), result);
-	}
-	return result;
-}
+import { actionModeSchema, appendGithubKeyValues, array, fetchGitHubOidcToken, formatHttpErrorMessage, getActionInput, inferJobsetName, inferPrNumber, inferRunnerSystem, inferTrustTier, looseObject, minLength, normalizeHttpUrl, nullable, optional, parse, parseBooleanInput, pipe, postJsonWithRetry, safeParse, splitListInput, string, writeActionState } from "./common-f08be2bc.mjs";
+import { applyScheduledTargetsOverlay, parseNixEvalJobsOutput } from "./nix-eval-11ef4edc.mjs";
 // action/main.ts
+const maxFlakeLockBytes = 524288;
+const textEncoder = new TextEncoder();
 const ingestPlanResponseSchema = looseObject({
 	evaluationId: pipe(string(), minLength(1)),
 	attemptId: optional(string()),
 	builds: optional(array(looseObject({
 		id: pipe(string(), minLength(1)),
-		drvPath: string()
+		drvPath: string(),
+		currentAttemptId: optional(nullable(string()))
 	})))
 });
 async function defaultFileExists(path) {
@@ -185,6 +107,9 @@ async function runActionMain(deps = {}) {
 	const modeParsed = safeParse(actionModeSchema, rawMode);
 	if (!modeParsed.success) throw new Error(`Invalid input mode: "${rawMode}" (expected auto, nix, or job)`);
 	const targetsFile = getActionInput("targets-file", env);
+	const scheduledTargetsFile = getActionInput("scheduled-targets-file", env);
+	const builtOutputsFile = getActionInput("built-outputs-file", env);
+	const finalize = parseBooleanInput(getActionInput("finalize", env), true, "finalize");
 	const attrRoots = splitListInput(getActionInput("attr-roots", env));
 	const cacheUrls = splitListInput(getActionInput("cache-urls", env));
 	const buildLogFile = getActionInput("build-log-file", env);
@@ -223,18 +148,35 @@ async function runActionMain(deps = {}) {
 			outputs: []
 		}];
 	} else if (targetsFile) {
-		const parsed = parseNixEvalJobsOutput(await readFileText(targetsFile));
+		const rawTargets = await readFileText(targetsFile);
+		const parsed = parseNixEvalJobsOutput(rawTargets);
 		if (parsed.errors.length > 0) {
 			const first = parsed.errors[0];
 			throw new Error(`Evaluation target error in ${first?.attrPath}: ${first?.error}`);
 		}
-		builds = parsed.builds;
+		if (scheduledTargetsFile) {
+			const rawScheduled = await readFileText(scheduledTargetsFile);
+			const parsedScheduled = parseNixEvalJobsOutput(rawScheduled);
+			if (parsedScheduled.errors.length > 0) {
+				const first = parsedScheduled.errors[0];
+				throw new Error(`Scheduled target error in ${first?.attrPath}: ${first?.error}`);
+			}
+			builds = applyScheduledTargetsOverlay(parsed.builds, parsedScheduled.builds);
+		} else builds = parsed.builds;
 	} else builds = await evaluateWithNixEvalJobs({
 		flakeRef,
 		attrRoots,
 		cacheUrls,
 		exec
 	});
+	let flakeLock;
+	if (resolvedMode === "nix" && !flakeRef.includes(":")) {
+		const lockPath = join(flakeRef, "flake.lock");
+		if (await fileExists(lockPath)) {
+			const rawLock = await readFileText(lockPath);
+			if (textEncoder.encode(rawLock).byteLength <= maxFlakeLockBytes) flakeLock = rawLock;
+		}
+	}
 	const prNumber = inferPrNumber(env.GITHUB_REF);
 	const planResponse = await postJsonWithRetry({
 		url: `${serverUrl}/api/v1/ingest/plan`,
@@ -245,6 +187,7 @@ async function runActionMain(deps = {}) {
 			commitSha,
 			gitRef: env.GITHUB_REF ?? null,
 			flakeRef: resolvedMode === "job" ? null : flakeRef,
+			...flakeLock !== void 0 ? { flakeLock } : {},
 			trustTier,
 			binding: {
 				platform: "github",
@@ -261,6 +204,7 @@ async function runActionMain(deps = {}) {
 	if (!planResponse.ok) throw new Error(await formatHttpErrorMessage("POST /api/v1/ingest/plan failed", planResponse));
 	const planPayload = parse(ingestPlanResponseSchema, await planResponse.json());
 	const buildId = syntheticDrvPath !== void 0 ? planPayload.builds?.find((entry) => entry.drvPath === syntheticDrvPath)?.id : void 0;
+	const skipStatusDrvPaths = (planPayload.builds ?? []).filter((entry) => entry.currentAttemptId !== null && entry.currentAttemptId !== void 0).map((entry) => entry.drvPath);
 	const stateFile = join(env.RUNNER_TEMP ?? tmpdir(), `unici-state-${crypto.randomUUID()}.json`);
 	await writeState(stateFile, {
 		serverUrl,
@@ -274,6 +218,10 @@ async function runActionMain(deps = {}) {
 		jobsetName,
 		commitSha,
 		buildLogFile,
+		targetsFile,
+		builtOutputsFile,
+		finalize,
+		...skipStatusDrvPaths.length > 0 ? { skipStatusDrvPaths } : {},
 		cacheUrls,
 		createdAt: now()
 	});

@@ -588,4 +588,58 @@ describe("createSpindleJetstreamEventHandler", () => {
       db.close();
     }
   });
+
+  it("matches bare repoDid against a linked GitHub project", async () => {
+    const db = createNodeSqliteDatabase(":memory:");
+    try {
+      await runMigrations(db);
+      const project = await upsertProject(db, {
+        slug: "acme/linked-repo",
+        displayName: "acme/linked-repo",
+        forge: "github",
+        repoUrl: "https://github.com/acme/linked-repo",
+        defaultBranch: "main",
+      });
+      await db.run("UPDATE projects SET repo_did = ?, knot_did = ? WHERE id = ?", [
+        "did:plc:linkedrepo",
+        "did:web:knot.example.com",
+        project.id,
+      ]);
+
+      const handler = createSpindleJetstreamEventHandler({ db });
+      await handler(
+        {
+          did: "did:plc:linkedrepo",
+          time_us: 1,
+          kind: "commit",
+          commit: {
+            rev: "r1",
+            operation: "create",
+            collection: "org.tangled.repo.pull",
+            rkey: "pr-linked",
+            record: {
+              target: {
+                repo: "at://did:plc:linkedrepo/org.tangled.repo/3repo",
+                branch: "main",
+              },
+              source: { sha: "sha-linked-1" },
+            },
+          },
+        },
+        {},
+      );
+      const evalRow = await db.first<{ id: string; project_id: string; commit_sha: string }>(
+        "SELECT id, project_id, commit_sha FROM evaluations WHERE commit_sha = 'sha-linked-1'",
+      );
+      expect(evalRow?.project_id).toBe(project.id);
+      const bindings = await listEvalBindings(db, evalRow!.id);
+      expect(bindings[0]).toMatchObject({
+        platform: "tangled",
+        repoDid: "did:plc:linkedrepo",
+        pullRkey: "pr-linked",
+      });
+    } finally {
+      db.close();
+    }
+  });
 });

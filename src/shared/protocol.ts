@@ -73,6 +73,8 @@ export const projectSchema = v.object({
   visibility: visibilitySchema,
   enabled: v.boolean(),
   knotDid: v.optional(v.nullable(v.string())),
+  repoDid: v.optional(v.nullable(v.string())),
+  defaultBranchConfirmed: v.optional(v.boolean()),
   createdAt: v.number(),
   updatedAt: v.number(),
 });
@@ -103,6 +105,8 @@ export const evaluationSchema = v.object({
   runSeq: v.pipe(v.number(), v.integer(), v.minValue(1)),
   gitRef: v.nullable(v.string()),
   flakeRef: v.nullable(v.string()),
+  flakeLock: v.optional(v.nullable(v.string())),
+  hydraId: v.optional(v.nullable(v.pipe(v.number(), v.integer()))),
   status: evaluationStatusSchema,
   trustTier: trustTierSchema,
   evalError: v.nullable(v.string()),
@@ -162,6 +166,7 @@ export const buildSchema = v.object({
   system: v.pipe(v.string(), v.minLength(1)),
   drvPath: v.pipe(v.string(), v.minLength(1)),
   nixName: v.pipe(v.string(), v.minLength(1)),
+  hydraId: v.optional(v.nullable(v.pipe(v.number(), v.integer()))),
   status: buildStatusSchema,
   trustTier: trustTierSchema,
   priority: v.number(),
@@ -252,6 +257,8 @@ export const ingestPlanRequestSchema = v.object({
   commitSha: v.pipe(v.string(), v.minLength(1)),
   gitRef: v.optional(v.nullable(v.string())),
   flakeRef: v.optional(v.nullable(v.string())),
+  flakeLock: v.optional(v.nullable(v.pipe(v.string(), v.maxLength(524_288)))),
+  defaultBranch: v.optional(v.nullable(v.pipe(v.string(), v.minLength(1), v.maxLength(255)))),
   trustTier: v.optional(trustTierSchema, "trusted_only"),
   retry: v.optional(v.boolean(), false),
   binding: v.optional(ingestBindingInputSchema),
@@ -321,8 +328,25 @@ export const claimAttemptResponseSchema = v.object({
   extraTrustedPublicKeys: v.optional(v.array(v.string())),
   heartbeatIntervalSec: v.number(),
   writeCredentials: v.optional(v.array(cacheWriteCredentialsSchema)),
+  commitSha: v.optional(v.string()),
+  gitRef: v.optional(v.nullable(v.string())),
+  flakeRef: v.optional(v.nullable(v.string())),
+  repoUrl: v.optional(v.string()),
 });
 export type ClaimAttemptResponse = v.InferOutput<typeof claimAttemptResponseSchema>;
+
+export const attemptExpandPlanRequestSchema = v.object({
+  token: v.pipe(v.string(), v.minLength(1)),
+  flakeLock: v.optional(v.nullable(v.pipe(v.string(), v.maxLength(524_288)))),
+  builds: v.array(ingestPlanBuildSchema),
+});
+export type AttemptExpandPlanRequest = v.InferOutput<typeof attemptExpandPlanRequestSchema>;
+
+export const attemptEventsRequestSchema = v.object({
+  token: v.pipe(v.string(), v.minLength(1)),
+  events: v.pipe(v.array(ingestEventItemSchema), v.maxLength(100)),
+});
+export type AttemptEventsRequest = v.InferOutput<typeof attemptEventsRequestSchema>;
 
 export const attemptHeartbeatRequestSchema = v.object({
   token: v.pipe(v.string(), v.minLength(1)),
@@ -440,48 +464,46 @@ export const spindleRepoRefSchema = v.object({
   knot: v.optional(v.string()),
 });
 
-export const spindleNotifyEventSchema = v.object({
-  kind: v.picklist(["push", "pull_request", "tag", "manual", "workflow_dispatch"]),
-  did: v.pipe(v.string(), v.minLength(1)),
-  rkey: v.optional(v.string()),
-  repo: v.optional(spindleRepoRefSchema),
-  ref: v.optional(v.string()),
-  rev: v.optional(v.string()),
-  pullRkey: v.optional(v.string()),
-  payload: v.optional(v.record(v.string(), v.unknown())),
-});
+export const spindleNotifyEventTypeSchema = v.picklist([
+  "org.tangled.ci.trigger.manual",
+  "org.tangled.event.push",
+  "org.tangled.event.pullRequest",
+]);
+
+export const spindleNotifyEventSchema = v.union([
+  v.object({
+    repo: v.pipe(v.string(), v.minLength(1)),
+    event: v.looseObject({
+      $type: spindleNotifyEventTypeSchema,
+    }),
+  }),
+  v.object({
+    kind: v.picklist(["push", "pull_request", "tag", "manual", "workflow_dispatch"]),
+    did: v.pipe(v.string(), v.minLength(1)),
+    rkey: v.optional(v.string()),
+    repo: v.optional(spindleRepoRefSchema),
+    ref: v.optional(v.string()),
+    rev: v.optional(v.string()),
+    pullRkey: v.optional(v.string()),
+    payload: v.optional(v.record(v.string(), v.unknown())),
+  }),
+]);
 export type SpindleNotifyEvent = v.InferOutput<typeof spindleNotifyEventSchema>;
 
-export const spindleDeclareRepoSchema = v.object({
-  did: v.pipe(v.string(), v.minLength(1)),
-  name: v.pipe(v.string(), v.minLength(1)),
-  knot: v.pipe(v.string(), v.minLength(1)),
-  rkey: v.optional(v.string()),
-  defaultBranch: v.optional(v.string()),
-  secret: v.optional(v.string()),
-});
+export const spindleDeclareRepoSchema = v.union([
+  v.object({
+    repo: v.pipe(v.string(), v.minLength(1)),
+  }),
+  v.object({
+    did: v.pipe(v.string(), v.minLength(1)),
+    name: v.pipe(v.string(), v.minLength(1)),
+    knot: v.pipe(v.string(), v.minLength(1)),
+    rkey: v.optional(v.string()),
+    defaultBranch: v.optional(v.string()),
+    secret: v.optional(v.string()),
+  }),
+]);
 export type SpindleDeclareRepo = v.InferOutput<typeof spindleDeclareRepoSchema>;
-
-export const spindleWorkflowDefinitionSchema = v.object({
-  name: v.pipe(v.string(), v.minLength(1)),
-  path: v.pipe(v.string(), v.minLength(1)),
-  description: v.optional(v.string()),
-  triggers: v.optional(v.array(v.string()), []),
-  content: v.optional(v.string()),
-});
-export type SpindleWorkflowDefinition = v.InferOutput<typeof spindleWorkflowDefinitionSchema>;
-
-export const spindleListWorkflowDefinitionsSchema = v.object({
-  workflows: v.array(spindleWorkflowDefinitionSchema),
-});
-export type SpindleListWorkflowDefinitions = v.InferOutput<
-  typeof spindleListWorkflowDefinitionsSchema
->;
-
-export const spindleGetWorkflowDefinitionSchema = v.object({
-  workflow: spindleWorkflowDefinitionSchema,
-});
-export type SpindleGetWorkflowDefinition = v.InferOutput<typeof spindleGetWorkflowDefinitionSchema>;
 
 export const spindleTriggerPipelineSchema = v.object({
   repo: spindleRepoRefSchema,
@@ -506,51 +528,68 @@ export const spindlePipelineSummarySchema = v.object({
 });
 export type SpindlePipelineSummary = v.InferOutput<typeof spindlePipelineSummarySchema>;
 
-export const spindleQueryPipelinesSchema = v.object({
-  pipelines: v.array(spindlePipelineSummarySchema),
-  cursor: v.optional(v.string()),
-});
-export type SpindleQueryPipelines = v.InferOutput<typeof spindleQueryPipelinesSchema>;
-
-export const spindleGetPipelineSchema = v.object({
-  pipeline: spindlePipelineSummarySchema,
-  jobs: v.array(
-    v.object({
-      id: v.string(),
-      name: v.string(),
-      system: v.string(),
-      status: buildStatusSchema,
-      drvPath: v.string(),
-      attemptId: v.nullable(v.string()),
-    }),
-  ),
-});
-export type SpindleGetPipeline = v.InferOutput<typeof spindleGetPipelineSchema>;
-
-export const spindleRetryPipelineSchema = v.object({
-  pipelineId: v.pipe(v.string(), v.minLength(1)),
-  jobId: v.optional(v.string()),
-});
+export const spindleRetryPipelineSchema = v.union([
+  v.object({
+    repo: v.pipe(v.string(), v.minLength(1)),
+    pipeline: v.pipe(v.string(), v.minLength(1)),
+    workflows: v.optional(v.array(v.pipe(v.string(), v.minLength(1)))),
+  }),
+  v.object({
+    pipelineId: v.pipe(v.string(), v.minLength(1)),
+    jobId: v.optional(v.string()),
+  }),
+]);
 export type SpindleRetryPipeline = v.InferOutput<typeof spindleRetryPipelineSchema>;
 
-export const spindleCancelPipelineSchema = v.object({
-  pipelineId: v.pipe(v.string(), v.minLength(1)),
-  reason: v.optional(v.string()),
-});
+export const spindleCancelPipelineSchema = v.union([
+  v.object({
+    repo: v.pipe(v.string(), v.minLength(1)),
+    pipeline: v.pipe(v.string(), v.minLength(1)),
+    reason: v.optional(v.string()),
+  }),
+  v.object({
+    pipelineId: v.pipe(v.string(), v.minLength(1)),
+    reason: v.optional(v.string()),
+  }),
+]);
 export type SpindleCancelPipeline = v.InferOutput<typeof spindleCancelPipelineSchema>;
 
-export const spindleApprovePipelineSchema = v.object({
-  pipelineId: v.pipe(v.string(), v.minLength(1)),
-  approved: v.boolean(),
-  comment: v.optional(v.string()),
-});
+export const spindleApprovePipelineSchema = v.union([
+  v.object({
+    repo: v.pipe(v.string(), v.minLength(1)),
+    pipeline: v.pipe(v.string(), v.minLength(1)),
+    approved: v.optional(v.boolean()),
+    comment: v.optional(v.string()),
+  }),
+  v.object({
+    pipelineId: v.pipe(v.string(), v.minLength(1)),
+    approved: v.boolean(),
+    comment: v.optional(v.string()),
+  }),
+]);
 export type SpindleApprovePipeline = v.InferOutput<typeof spindleApprovePipelineSchema>;
+
+export const spindleAddSecretSchema = v.object({
+  repo: v.pipe(v.string(), v.minLength(1)),
+  key: v.pipe(v.string(), v.minLength(1), v.maxLength(50)),
+  value: v.pipe(v.string(), v.minLength(1), v.maxLength(4096)),
+});
+export type SpindleAddSecret = v.InferOutput<typeof spindleAddSecretSchema>;
+
+export const spindleRemoveSecretSchema = v.object({
+  repo: v.pipe(v.string(), v.minLength(1)),
+  key: v.pipe(v.string(), v.minLength(1), v.maxLength(50)),
+});
+export type SpindleRemoveSecret = v.InferOutput<typeof spindleRemoveSecretSchema>;
 
 export const spindleLogControlFrameSchema = v.object({
   type: v.literal("control"),
   state: v.picklist(["open", "backfill", "live", "eof", "error"]),
   cursor: v.optional(v.number()),
   message: v.optional(v.string()),
+  workflow: v.optional(v.string()),
+  step: v.optional(v.number()),
+  outcome: v.optional(v.picklist(["success", "failure", "cancelled"])),
 });
 
 export const spindleLogDataFrameSchema = v.object({
@@ -559,6 +598,8 @@ export const spindleLogDataFrameSchema = v.object({
   stream: v.optional(v.picklist(["stdout", "stderr", "system"]), "stdout"),
   chunk: v.string(),
   timestamp: v.optional(v.number()),
+  workflow: v.optional(v.string()),
+  step: v.optional(v.number()),
 });
 
 export const spindleLogFrameSchema = v.variant("type", [

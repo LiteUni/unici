@@ -42,6 +42,7 @@ export interface CircleCiProviderConfig {
   resourceClassLinux?: string;
   trustTier?: readonly TrustTier[];
   capabilities?: ProviderCapabilities;
+  allowedProjects?: readonly string[];
   baseUrl?: string;
   useLegacyPipeline?: boolean;
   allowInsecureLocalhost?: boolean;
@@ -84,6 +85,9 @@ export function createCircleCiProvider(config: CircleCiProviderConfig): ComputeP
     kind: "circleci",
     capabilities,
     trustTier,
+    ...(config.allowedProjects && config.allowedProjects.length > 0
+      ? { allowedProjects: config.allowedProjects }
+      : {}),
 
     async dispatch(request: ProviderDispatchRequest): Promise<ProviderDispatchResult> {
       const workerEnv = buildWorkerEnv(request);
@@ -91,13 +95,16 @@ export function createCircleCiProvider(config: CircleCiProviderConfig): ComputeP
       const branch = request.gitRef?.startsWith("refs/heads/")
         ? request.gitRef.slice("refs/heads/".length)
         : (config.defaultBranch ?? "main");
-      const parameters = {
+      const parameters: Record<string, string | boolean> = {
         unici_dispatch: true,
         unici_resource_class: resourceClass,
-        unici_server_url: workerEnv.UNICI_SERVER_URL,
-        unici_attempt_id: workerEnv.UNICI_ATTEMPT_ID,
-        unici_claim_token: workerEnv.UNICI_CLAIM_TOKEN,
+        unici_server_url: workerEnv.UNICI_SERVER_URL!,
+        unici_attempt_id: workerEnv.UNICI_ATTEMPT_ID!,
+        unici_claim_token: workerEnv.UNICI_CLAIM_TOKEN!,
       };
+      if (workerEnv.UNICI_COMMIT_SHA) {
+        parameters.unici_commit_sha = workerEnv.UNICI_COMMIT_SHA;
+      }
       const useRunEndpoint = !config.useLegacyPipeline && config.definitionId !== undefined;
       const endpoint = useRunEndpoint
         ? `${baseUrl}/api/v2/project/${projectSlug}/pipeline/run`
@@ -105,7 +112,7 @@ export function createCircleCiProvider(config: CircleCiProviderConfig): ComputeP
       const body = useRunEndpoint
         ? {
             definition_id: config.definitionId,
-            checkout: { branch },
+            checkout: request.commitSha ? { sha: request.commitSha } : { branch },
             parameters,
           }
         : {
@@ -115,6 +122,7 @@ export function createCircleCiProvider(config: CircleCiProviderConfig): ComputeP
 
       const response = await fetchImpl(endpoint, {
         method: "POST",
+        redirect: "manual",
         headers: authHeaders,
         body: JSON.stringify(body),
       });
@@ -143,6 +151,7 @@ export function createCircleCiProvider(config: CircleCiProviderConfig): ComputeP
       const pipelineId = assertSafePathSegment(externalRunId, "circleci pipelineId");
       const listResp = await fetchImpl(`${baseUrl}/api/v2/pipeline/${pipelineId}/workflow`, {
         method: "GET",
+        redirect: "manual",
         headers: authHeaders,
       });
       if (!listResp.ok) {
@@ -167,6 +176,7 @@ export function createCircleCiProvider(config: CircleCiProviderConfig): ComputeP
         const workflowId = assertSafePathSegment(workflow.id, "circleci workflowId");
         const cancelResp = await fetchImpl(`${baseUrl}/api/v2/workflow/${workflowId}/cancel`, {
           method: "POST",
+          redirect: "manual",
           headers: authHeaders,
         });
         if (!cancelResp.ok && cancelResp.status !== 404 && cancelResp.status !== 409) {

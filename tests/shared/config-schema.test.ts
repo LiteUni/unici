@@ -16,6 +16,7 @@ describe("parseUniciToml", () => {
       exclude_workflows = ["release.yml"]
       triggers = ["pull_request", "push"]
       systems = ["x86_64-linux", "aarch64-darwin"]
+      command = "  npm test  "
     `);
 
     expect(config).toEqual({
@@ -25,13 +26,14 @@ describe("parseUniciToml", () => {
         exclude_workflows: ["release.yml"],
         triggers: ["pull_request", "push"],
         systems: ["x86_64-linux", "aarch64-darwin"],
+        command: "npm test",
       },
     });
   });
 
   it("fills defaults for omitted sections", () => {
     expect(parseUniciToml("")).toEqual({
-      eval: { attr_roots: [] },
+      eval: { attr_roots: ["hydraJobs", "checks", "packages"] },
       fallback: {
         enabled: false,
         exclude_workflows: [],
@@ -41,7 +43,8 @@ describe("parseUniciToml", () => {
     });
   });
 
-  it("rejects unknown keys, duplicate tables, and top-level keys", () => {
+  it("rejects unknown keys, duplicate tables, empty fallback command, and top-level keys", () => {
+    expect(() => parseUniciToml('[fallback]\ncommand = "   "')).toThrow(UniciConfigError);
     expect(() => parseUniciToml('[eval]\nunknown = "x"')).toThrow(UniciConfigError);
     expect(() => parseUniciToml("[eval]\n[eval]")).toThrow(UniciConfigError);
     expect(() => parseUniciToml("enabled = true")).toThrow(UniciConfigError);

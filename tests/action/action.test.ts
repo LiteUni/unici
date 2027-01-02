@@ -530,4 +530,225 @@ describe("GitHub Action main and post", () => {
       runPlanFailure(new Response("x".repeat(8 * 1024), { status: 401 })),
     ).rejects.toThrow(/^POST \/api\/v1\/ingest\/plan failed: HTTP 401$/);
   });
+
+  it("merges scheduled-targets-file, sends flake.lock, and skips complete when finalize=false on success", async () => {
+    const savedStates = new Map<string, ActionState>();
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const logs: string[] = [];
+    const files: Record<string, string> = {
+      "/tmp/candidates.json": JSON.stringify([
+        {
+          name: "cached-pkg",
+          system: "x86_64-linux",
+          outputName: "out",
+          drvPath: "/nix/store/cached.drv",
+          outputPath: "/nix/store/cached-out",
+        },
+        {
+          name: "todo-pkg",
+          system: "x86_64-linux",
+          outputName: "out",
+          drvPath: "/nix/store/todo.drv",
+          outputPath: "/nix/store/todo-out",
+        },
+      ]),
+      "/tmp/scheduled.json": JSON.stringify([
+        {
+          name: "todo-pkg",
+          system: "x86_64-linux",
+          outputName: "out",
+          drvPath: "/nix/store/todo.drv",
+          outputPath: "/nix/store/todo-out",
+        },
+      ]),
+      "flake.lock": '{"version":7}',
+    };
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.startsWith("https://oidc.example.com/token")) {
+        return Response.json({ value: "oidc-jwt" });
+      }
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      requests.push({ url: urlStr, body });
+      if (urlStr.endsWith("/api/v1/ingest/plan")) {
+        return Response.json({
+          evaluationId: "eval-split-1",
+          builds: [
+            { id: "b1", drvPath: "/nix/store/cached.drv", currentAttemptId: null },
+            { id: "b2", drvPath: "/nix/store/todo.drv", currentAttemptId: "att-active" },
+          ],
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    const mainRes = await runActionMain({
+      env: {
+        INPUT_SERVER: "https://ci.example.com",
+        INPUT_MODE: "nix",
+        "INPUT_TARGETS-FILE": "/tmp/candidates.json",
+        "INPUT_SCHEDULED-TARGETS-FILE": "/tmp/scheduled.json",
+        "INPUT_BUILT-OUTPUTS-FILE": "/tmp/built.txt",
+        INPUT_FINALIZE: "false",
+        GITHUB_REPOSITORY: "acme/widgets",
+        GITHUB_SHA: "deadbeef",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_RUN_ID: "55",
+        ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.example.com/token",
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req-tok",
+      },
+      fetchImpl: fetchMock,
+      fileExists: async (path) => path in files,
+      readFileText: async (path) => files[path]!,
+      writeState: async (path, state) => {
+        savedStates.set(path, state);
+      },
+      appendEnv: async () => {},
+      appendOutput: async () => {},
+      log: () => {},
+    });
+
+    const planBuilds = requests[0]?.body.builds as Array<{ drvPath: string; isCached: boolean }>;
+    expect(planBuilds).toEqual([
+      expect.objectContaining({ drvPath: "/nix/store/cached.drv", isCached: true }),
+      expect.objectContaining({ drvPath: "/nix/store/todo.drv", isCached: false }),
+    ]);
+    expect(requests[0]?.body.flakeLock).toBe('{"version":7}');
+    const state = savedStates.get(mainRes.stateFile)!;
+    expect(state.finalize).toBe(false);
+    expect(state.skipStatusDrvPaths).toEqual(["/nix/store/todo.drv"]);
+
+    // Success with finalize=false keeps evaluation open without calling /ingest/complete
+    requests.length = 0;
+    await runActionPost({
+      env: {
+        UNICI_STATE_FILE: mainRes.stateFile,
+        UNICI_JOB_STATUS: "success",
+        ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.example.com/token",
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req-tok",
+      },
+      fetchImpl: fetchMock,
+      readState: async () => state,
+      log: (msg) => logs.push(msg),
+    });
+    expect(requests.some((r) => r.url.endsWith("/api/v1/ingest/complete"))).toBe(false);
+    expect(logs.some((msg) => msg.includes("keeping evaluation eval-split-1 open"))).toBe(true);
+
+    // Failure with finalize=false still finalizes the evaluation
+    requests.length = 0;
+    await runActionPost({
+      env: {
+        UNICI_STATE_FILE: mainRes.stateFile,
+        UNICI_JOB_STATUS: "failure",
+        ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.example.com/token",
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req-tok",
+      },
+      fetchImpl: fetchMock,
+      readState: async () => state,
+      log: () => {},
+    });
+    expect(requests.some((r) => r.url.endsWith("/api/v1/ingest/complete"))).toBe(true);
+  });
+
+  it("emits batched per-drv events from built-outputs-file, handles multi-output drvs, skips active attempts, and detects timeout", async () => {
+    const targets = [
+      {
+        name: "multi",
+        system: "x86_64-linux",
+        outputName: "out",
+        drvPath: "/nix/store/multi.drv",
+        outputPath: "/nix/store/multi-out",
+      },
+      {
+        name: "multi",
+        system: "x86_64-linux",
+        outputName: "dev",
+        drvPath: "/nix/store/multi.drv",
+        outputPath: "/nix/store/multi-dev",
+      },
+      {
+        name: "skipped",
+        system: "x86_64-linux",
+        outputName: "out",
+        drvPath: "/nix/store/skipped.drv",
+        outputPath: "/nix/store/skipped-out",
+      },
+      ...Array.from({ length: 105 }, (_, i) => ({
+        name: `pkg-${i}`,
+        system: "x86_64-linux",
+        outputName: "out",
+        drvPath: `/nix/store/pkg-${i}.drv`,
+        outputPath: `/nix/store/pkg-${i}-out`,
+      })),
+    ];
+    const builtPaths = [
+      "/nix/store/multi-out",
+      ...Array.from({ length: 105 }, (_, i) => `/nix/store/pkg-${i}-out`),
+    ].join("\n");
+
+    const eventBatches: Array<Array<Record<string, unknown>>> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.startsWith("https://oidc.example.com/token")) {
+        return Response.json({ value: "oidc-jwt" });
+      }
+      if (urlStr.endsWith("/api/v1/ingest/events")) {
+        const body = JSON.parse(String(init?.body)) as {
+          events: Array<Record<string, unknown>>;
+        };
+        eventBatches.push(body.events);
+      }
+      return Response.json({ ok: true });
+    });
+
+    const result = await runActionPost({
+      env: {
+        UNICI_STATE_FILE: "/tmp/state.json",
+        UNICI_JOB_STATUS: "failure",
+        ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.example.com/token",
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req-tok",
+      },
+      fetchImpl: fetchMock,
+      readState: async () => ({
+        serverUrl: "https://ci.example.com",
+        oidcAudience: "https://ci.example.com",
+        evaluationId: "eval-batch-1",
+        mode: "nix",
+        projectSlug: "acme/widgets",
+        jobsetName: "main",
+        commitSha: "deadbeef",
+        targetsFile: "/tmp/scheduled.json",
+        builtOutputsFile: "/tmp/built.txt",
+        buildLogFile: "/tmp/nix-build.log",
+        finalize: true,
+        skipStatusDrvPaths: ["/nix/store/skipped.drv"],
+        cacheUrls: [],
+        createdAt: 1000,
+      }),
+      readFileText: async (path) =>
+        path === "/tmp/scheduled.json" ? JSON.stringify(targets) : builtPaths,
+      openLogStream: () =>
+        chunksOf([
+          "The distributed build exceeded its 45-minute budget; publishing whatever finished.\n",
+        ]),
+      now: () => 5000,
+      log: () => {},
+    });
+
+    expect(result.failureKind).toBe("execution_timeout");
+    const statusBatches = eventBatches.filter((batch) =>
+      batch.some((e) => e.drvPath !== undefined),
+    );
+    expect(statusBatches.length).toBeGreaterThanOrEqual(2);
+    for (const batch of statusBatches) {
+      expect(batch.length).toBeLessThanOrEqual(100);
+    }
+    const flat = statusBatches.flat();
+    expect(flat.find((e) => e.drvPath === "/nix/store/skipped.drv")).toBeUndefined();
+    expect(flat.find((e) => e.drvPath === "/nix/store/multi.drv")).toMatchObject({
+      status: "failed_build",
+      failureKind: "execution_timeout",
+    });
+    expect(flat.find((e) => e.drvPath === "/nix/store/pkg-0.drv")?.status).toBe("succeeded");
+  });
 });

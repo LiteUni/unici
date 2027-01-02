@@ -40,6 +40,7 @@ export interface ResourceRequirements {
 
 export interface RouteSelectionRequest {
   projectId: string;
+  projectSlug?: string;
   attrPath: string;
   system: string;
   trustTier: TrustTier;
@@ -217,7 +218,20 @@ export async function selectEligibleProviders(
   const rejected: Array<{ providerId: string; reason: string }> = [];
 
   for (const provider of providers) {
-    // Layer 1: system compatibility, requiredSystemFeatures, and trustTier isolation
+    // Layer 1: project scope, system compatibility, requiredSystemFeatures, and trustTier isolation
+    if (provider.allowedProjects && provider.allowedProjects.length > 0) {
+      const normalizedSlug = request.projectSlug?.trim().toLowerCase() ?? "";
+      const projectAllowed =
+        normalizedSlug.length > 0 &&
+        provider.allowedProjects.some((entry) => entry.trim().toLowerCase() === normalizedSlug);
+      if (!projectAllowed) {
+        rejected.push({
+          providerId: provider.id,
+          reason: `project ${request.projectSlug ?? "<unknown>"} not allowed`,
+        });
+        continue;
+      }
+    }
     if (!provider.capabilities.systems.includes(request.system)) {
       rejected.push({ providerId: provider.id, reason: `unsupported system ${request.system}` });
       continue;
@@ -299,6 +313,7 @@ export async function dispatchFallback(
   const claimTokenTtlSec = input.claimTokenTtlSec ?? defaultClaimTokenTtlSec;
   const selection = await selectEligibleProviders(input.db, input.providers, {
     projectId: input.projectId,
+    projectSlug: input.projectSlug,
     attrPath: input.attrPath,
     system: input.system,
     trustTier: input.trustTier,

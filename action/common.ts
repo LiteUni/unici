@@ -25,6 +25,10 @@ export const actionStateSchema = v.object({
   jobsetName: v.pipe(v.string(), v.minLength(1)),
   commitSha: v.pipe(v.string(), v.minLength(1)),
   buildLogFile: v.optional(v.string()),
+  targetsFile: v.optional(v.string()),
+  builtOutputsFile: v.optional(v.string()),
+  finalize: v.optional(v.boolean()),
+  skipStatusDrvPaths: v.optional(v.array(v.string())),
   cacheUrls: v.array(v.string()),
   createdAt: v.number(),
 });
@@ -46,6 +50,24 @@ export function getActionInput(
   }
   const trimmed = raw.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function parseBooleanInput(
+  raw: string | undefined,
+  defaultValue: boolean,
+  name: string,
+): boolean {
+  if (raw === undefined) {
+    return defaultValue;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true" || normalized === "1" || normalized === "yes") {
+    return true;
+  }
+  if (normalized === "false" || normalized === "0" || normalized === "no") {
+    return false;
+  }
+  throw new Error(`Invalid boolean input ${name}: "${raw}" (expected true or false)`);
 }
 
 export function splitListInput(raw: string | undefined): string[] {
@@ -136,6 +158,7 @@ export async function fetchGitHubOidcToken(params: {
   url.searchParams.set("audience", params.audience);
   const fetchImpl = params.fetchImpl ?? fetch;
   const response = await fetchImpl(url, {
+    redirect: "manual",
     headers: {
       authorization: `Bearer ${params.requestToken}`,
       accept: "application/json",
