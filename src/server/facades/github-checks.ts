@@ -11,6 +11,10 @@ import {
 
 const defaultGitHubApiBaseUrl = "https://api.github.com";
 const tokenRefreshSkewMs = 60_000;
+const installationIdCacheTtlMs = 600_000;
+const installationMissCacheTtlMs = 30_000;
+const maxInstallationCacheEntries = 256;
+const maxInstallationResponseBytes = 64 * 1024;
 const maxCheckOutputTextChars = 60_000;
 const maxGitHubContentBytes = 512 * 1024;
 const textDecoder = new TextDecoder();
@@ -19,6 +23,10 @@ export const individualCheckRunThreshold = 15;
 const installationTokenResponseSchema = v.object({
   token: v.pipe(v.string(), v.minLength(1)),
   expires_at: v.string(),
+});
+
+const repoInstallationResponseSchema = v.object({
+  id: v.pipe(v.number(), v.integer(), v.minValue(1)),
 });
 
 const checkRunAnnotationSchema = v.object({
@@ -37,6 +45,7 @@ const checkRunResponseSchema = v.object({
 
 export interface GitHubAppTokenProvider {
   getInstallationToken(installationId: string): Promise<string>;
+  resolveRepoInstallationId(repoFullName: string): Promise<string | null>;
   clearCache(): void;
 }
 
@@ -55,6 +64,33 @@ export function createGitHubAppTokenProvider(params: {
   const fetchImpl = params.fetchImpl ?? fetch;
   const cache = new Map<string, { token: string; expiresAtMs: number }>();
   const inflight = new Map<string, Promise<string>>();
+  const installationCache = new Map<
+    string,
+    { installationId: string | null; expiresAtMs: number }
+  >();
+  const installationInflight = new Map<string, Promise<string | null>>();
+
+  function recordInstallationCache(
+    cacheKey: string,
+    installationId: string | null,
+    ttlMs: number,
+  ): void {
+    const nowMs = Date.now();
+    if (installationCache.size >= maxInstallationCacheEntries) {
+      for (const [key, entry] of installationCache) {
+        if (entry.expiresAtMs <= nowMs) {
+          installationCache.delete(key);
+        }
+      }
+      if (installationCache.size >= maxInstallationCacheEntries) {
+        const oldestKey = installationCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          installationCache.delete(oldestKey);
+        }
+      }
+    }
+    installationCache.set(cacheKey, { installationId, expiresAtMs: nowMs + ttlMs });
+  }
 
   async function mintToken(installationId: string): Promise<string> {
     const safeInstallationId = assertSafePathSegment(installationId, "github installationId");
@@ -85,6 +121,48 @@ export function createGitHubAppTokenProvider(params: {
     return parsed.token;
   }
 
+  async function fetchRepoInstallationId(repoFullName: string): Promise<string | null> {
+    const safeRepo = assertSafeRepoSlug(repoFullName, "github repoFullName");
+    const cacheKey = repoFullName.toLowerCase();
+    const appJwt = await signGitHubAppJwt({
+      appId: params.appId,
+      privateKeyPem: params.privateKeyPem,
+    });
+    const response = await fetchImpl(`${apiBaseUrl}/repos/${safeRepo}/installation`, {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(5_000),
+      headers: {
+        authorization: `Bearer ${appJwt}`,
+        accept: "application/vnd.github+json",
+        "x-github-api-version": "2022-11-28",
+        "user-agent": "unici",
+      },
+    });
+    if (response.status === 404) {
+      recordInstallationCache(cacheKey, null, installationMissCacheTtlMs);
+      return null;
+    }
+    if (!response.ok) {
+      throw new Error(`GitHub repo installation lookup failed: HTTP ${response.status}`);
+    }
+    const bytesResult = await readBoundedBytes(
+      response,
+      maxInstallationResponseBytes,
+      "github repo installation",
+    );
+    if (!bytesResult.ok) {
+      throw new Error(`GitHub repo installation response rejected: ${bytesResult.error}`);
+    }
+    const parsed = v.parse(
+      repoInstallationResponseSchema,
+      JSON.parse(textDecoder.decode(bytesResult.value)),
+    );
+    const installationId = String(parsed.id);
+    recordInstallationCache(cacheKey, installationId, installationIdCacheTtlMs);
+    return installationId;
+  }
+
   return {
     async getInstallationToken(installationId: string): Promise<string> {
       const cached = cache.get(installationId);
@@ -102,8 +180,26 @@ export function createGitHubAppTokenProvider(params: {
       return promise;
     },
 
+    async resolveRepoInstallationId(repoFullName: string): Promise<string | null> {
+      const cacheKey = repoFullName.toLowerCase();
+      const cached = installationCache.get(cacheKey);
+      if (cached && cached.expiresAtMs > Date.now()) {
+        return cached.installationId;
+      }
+      const existingPromise = installationInflight.get(cacheKey);
+      if (existingPromise) {
+        return existingPromise;
+      }
+      const promise = fetchRepoInstallationId(repoFullName).finally(() => {
+        installationInflight.delete(cacheKey);
+      });
+      installationInflight.set(cacheKey, promise);
+      return promise;
+    },
+
     clearCache(): void {
       cache.clear();
+      installationCache.clear();
     },
   };
 }

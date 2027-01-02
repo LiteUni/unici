@@ -38,6 +38,7 @@ export interface CircleCiProviderConfig {
   projectSlug: string;
   definitionId?: string;
   defaultBranch?: string;
+  runnerBranch?: string;
   resourceClassMacos?: string;
   resourceClassLinux?: string;
   trustTier?: readonly TrustTier[];
@@ -92,19 +93,23 @@ export function createCircleCiProvider(config: CircleCiProviderConfig): ComputeP
     async dispatch(request: ProviderDispatchRequest): Promise<ProviderDispatchResult> {
       const workerEnv = buildWorkerEnv(request);
       const resourceClass = selectResourceClass(request.system, config);
-      const branch = request.gitRef?.startsWith("refs/heads/")
-        ? request.gitRef.slice("refs/heads/".length)
-        : (config.defaultBranch ?? "main");
+      const runnerBranch = config.runnerBranch?.trim();
+      const branch =
+        runnerBranch && runnerBranch.length > 0
+          ? runnerBranch
+          : request.gitRef?.startsWith("refs/heads/")
+            ? request.gitRef.slice("refs/heads/".length)
+            : (config.defaultBranch ?? "main");
       const parameters: Record<string, string | boolean> = {
         unici_dispatch: true,
         unici_resource_class: resourceClass,
         unici_server_url: workerEnv.UNICI_SERVER_URL!,
         unici_attempt_id: workerEnv.UNICI_ATTEMPT_ID!,
         unici_claim_token: workerEnv.UNICI_CLAIM_TOKEN!,
+        unici_project_slug: workerEnv.UNICI_PROJECT_SLUG!,
+        unici_commit_sha: workerEnv.UNICI_COMMIT_SHA ?? "",
+        unici_git_ref: workerEnv.UNICI_GIT_REF ?? "",
       };
-      if (workerEnv.UNICI_COMMIT_SHA) {
-        parameters.unici_commit_sha = workerEnv.UNICI_COMMIT_SHA;
-      }
       const useRunEndpoint = !config.useLegacyPipeline && config.definitionId !== undefined;
       const endpoint = useRunEndpoint
         ? `${baseUrl}/api/v2/project/${projectSlug}/pipeline/run`
@@ -112,7 +117,8 @@ export function createCircleCiProvider(config: CircleCiProviderConfig): ComputeP
       const body = useRunEndpoint
         ? {
             definition_id: config.definitionId,
-            checkout: request.commitSha ? { sha: request.commitSha } : { branch },
+            config: { branch },
+            checkout: { branch },
             parameters,
           }
         : {

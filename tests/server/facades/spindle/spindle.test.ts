@@ -33,7 +33,10 @@ import {
   validateKnotHostOrDid,
   type DidVerificationKey,
 } from "../../../../src/server/facades/spindle/auth.ts";
-import { clearManifestCache } from "../../../../src/server/facades/spindle/manifest.ts";
+import {
+  clearManifestCache,
+  resolveRepoFromManifest,
+} from "../../../../src/server/facades/spindle/manifest.ts";
 import {
   buildPipelineChannelKey,
   type SpindlePipelineView,
@@ -946,6 +949,122 @@ describe("spindle 1.20+ XRPC routes", () => {
       expect(serverSocket.closes).toEqual([{ code: 1000, reason: "superseded" }]);
     } finally {
       h.db.close();
+    }
+  });
+
+  it("admits allowlisted Tangled owner repos only when owner PDS declares the repo DID", async () => {
+    clearDidCache();
+    clearManifestCache();
+    const db = createNodeSqliteDatabase(":memory:");
+    try {
+      await runMigrations(db);
+      const config = loadServerConfig({
+        UNICI_PUBLIC_BASE_URL: `https://${spindleHost}`,
+        UNICI_SPINDLE_ENABLED: "true",
+        UNICI_SPINDLE_HOSTNAME: spindleHost,
+        UNICI_SPINDLE_ADMISSION: "allowlist",
+        UNICI_SPINDLE_ALLOWED_DIDS: ownerDid,
+      });
+      let ownerDeclarations: Array<{ value: { repo: string } }> = [];
+      let listRecordsCalls = 0;
+      const siblingRepoDid = "did:plc:sibling54321";
+      const fetchImpl: typeof fetch = async (input) => {
+        const url = String(input);
+        if (
+          url === `https://plc.directory/${repoDid}` ||
+          url === `https://plc.directory/${siblingRepoDid}`
+        ) {
+          return Response.json({
+            id: url.slice("https://plc.directory/".length),
+            service: [
+              {
+                id: "#atproto_pds",
+                type: "AtprotoPersonalDataServer",
+                serviceEndpoint: "https://repo-pds.example.com",
+              },
+            ],
+          });
+        }
+        if (url.startsWith("https://repo-pds.example.com/xrpc/com.atproto.repo.getRecord")) {
+          const isSibling = url.includes(encodeURIComponent(siblingRepoDid));
+          return Response.json({
+            value: {
+              $type: "org.tangled.repo.manifest",
+              spindle: spindleDid,
+              visibility: "public",
+              declaration: { owner: ownerDid, name: isSibling ? "sibling" : "widgets" },
+            },
+          });
+        }
+        if (url === `https://plc.directory/${ownerDid}`) {
+          return Response.json({
+            id: ownerDid,
+            service: [
+              {
+                id: "#atproto_pds",
+                type: "AtprotoPersonalDataServer",
+                serviceEndpoint: "https://owner-pds.example.com",
+              },
+            ],
+          });
+        }
+        if (url.startsWith("https://owner-pds.example.com/xrpc/com.atproto.repo.listRecords")) {
+          listRecordsCalls += 1;
+          return Response.json({ records: ownerDeclarations });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const rejected = await resolveRepoFromManifest({
+        db,
+        config,
+        repoDid,
+        spindleDid,
+        spindleHostname: spindleHost,
+        fetchImpl,
+      });
+      expect(rejected).toBeNull();
+      expect(listRecordsCalls).toBe(1);
+
+      // Cached miss avoids re-querying owner PDS within the negative TTL window
+      expect(
+        await resolveRepoFromManifest({
+          db,
+          config,
+          repoDid,
+          spindleDid,
+          spindleHostname: spindleHost,
+          fetchImpl,
+        }),
+      ).toBeNull();
+      expect(listRecordsCalls).toBe(1);
+
+      clearManifestCache();
+      ownerDeclarations = [{ value: { repo: repoDid } }, { value: { repo: siblingRepoDid } }];
+      const admitted = await resolveRepoFromManifest({
+        db,
+        config,
+        repoDid,
+        spindleDid,
+        spindleHostname: spindleHost,
+        fetchImpl,
+      });
+      expect(admitted?.repoDid).toBe(repoDid);
+      expect(admitted?.ownerDid).toBe(ownerDid);
+
+      // Sibling repo declared in the same owner listing reuses the cached owner page
+      const sibling = await resolveRepoFromManifest({
+        db,
+        config,
+        repoDid: siblingRepoDid,
+        spindleDid,
+        spindleHostname: spindleHost,
+        fetchImpl,
+      });
+      expect(sibling?.repoDid).toBe(siblingRepoDid);
+      expect(listRecordsCalls).toBe(2);
+    } finally {
+      db.close();
     }
   });
 });

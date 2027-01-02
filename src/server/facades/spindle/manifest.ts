@@ -22,9 +22,13 @@ import { buildTangledProjectSlug, parseRepoParam } from "./mapping.ts";
 
 const maxManifestBytes = 64 * 1024;
 const maxKnotBranchesBytes = 64 * 1024;
+const maxDeclarationPageBytes = 256 * 1024;
+const maxDeclarationPages = 5;
 const externalFetchTimeoutMs = 5_000;
 const negativeCacheTtlMs = 30_000;
+const ownerDeclarationCacheTtlMs = 300_000;
 const maxNegativeCacheEntries = 512;
+const maxOwnerDeclarationCacheEntries = 512;
 const textDecoder = new TextDecoder();
 
 const repoManifestValueSchema = v.looseObject({
@@ -47,6 +51,19 @@ const getRecordResponseSchema = v.looseObject({
   value: repoManifestValueSchema,
 });
 
+const ownerDeclarationListSchema = v.looseObject({
+  records: v.array(
+    v.looseObject({
+      value: v.optional(
+        v.looseObject({
+          repo: v.optional(v.string()),
+        }),
+      ),
+    }),
+  ),
+  cursor: v.optional(v.string()),
+});
+
 const knotBranchesResponseSchema = v.looseObject({
   branches: v.array(
     v.looseObject({
@@ -64,27 +81,173 @@ const knotBranchesResponseSchema = v.looseObject({
   ),
 });
 
+interface CachedOwnerDeclarations {
+  repoDids: Set<string>;
+  fetchedAtMs: number;
+  expiresAtMs: number;
+}
+
 const negativeManifestCache = new Map<string, number>();
+const ownerDeclarationsCache = new Map<string, CachedOwnerDeclarations>();
 
 export function clearManifestCache(): void {
   negativeManifestCache.clear();
+  ownerDeclarationsCache.clear();
 }
 
-function recordNegativeManifest(repoDid: string, nowMs: number): void {
-  if (negativeManifestCache.size >= maxNegativeCacheEntries) {
-    for (const [key, expiresAt] of negativeManifestCache) {
-      if (expiresAt <= nowMs) {
-        negativeManifestCache.delete(key);
+function recordBoundedExpiry<V extends { expiresAtMs: number } | number>(
+  cache: Map<string, V>,
+  key: string,
+  value: V,
+  maxEntries: number,
+  nowMs: number,
+): void {
+  if (cache.size >= maxEntries) {
+    for (const [entryKey, entry] of cache) {
+      const entryExpiresAt = typeof entry === "number" ? entry : entry.expiresAtMs;
+      if (entryExpiresAt <= nowMs) {
+        cache.delete(entryKey);
       }
     }
-    if (negativeManifestCache.size >= maxNegativeCacheEntries) {
-      const oldestKey = negativeManifestCache.keys().next().value;
+    if (cache.size >= maxEntries) {
+      const oldestKey = cache.keys().next().value;
       if (oldestKey !== undefined) {
-        negativeManifestCache.delete(oldestKey);
+        cache.delete(oldestKey);
       }
     }
   }
-  negativeManifestCache.set(repoDid, nowMs + negativeCacheTtlMs);
+  cache.set(key, value);
+}
+
+function recordNegativeManifest(repoDid: string, nowMs: number): void {
+  recordBoundedExpiry(
+    negativeManifestCache,
+    repoDid,
+    nowMs + negativeCacheTtlMs,
+    maxNegativeCacheEntries,
+    nowMs,
+  );
+}
+
+async function verifyOwnerRepoDeclaration(params: {
+  ownerDid: string;
+  repoDid: string;
+  plcDirectoryUrl: string;
+  fetchImpl: typeof fetch;
+  allowInsecureLocalhost: boolean;
+}): Promise<boolean> {
+  const nowMs = Date.now();
+  const cached = ownerDeclarationsCache.get(params.ownerDid);
+  if (cached && cached.expiresAtMs > nowMs) {
+    if (cached.repoDids.has(params.repoDid)) {
+      return true;
+    }
+    // Serve misses from the cached listing briefly to avoid hammering the owner PDS on bogus repo DIDs
+    if (nowMs - cached.fetchedAtMs < negativeCacheTtlMs) {
+      return false;
+    }
+  }
+
+  let ownerDidDoc;
+  try {
+    ownerDidDoc = await fetchDidDocument({
+      did: params.ownerDid,
+      plcDirectoryUrl: params.plcDirectoryUrl,
+      fetchImpl: params.fetchImpl,
+      fetchTimeoutMs: externalFetchTimeoutMs,
+      allowInsecureLocalhost: params.allowInsecureLocalhost,
+    });
+  } catch {
+    return false;
+  }
+  const ownerPdsService = findDidService(
+    ownerDidDoc.service,
+    params.ownerDid,
+    "atproto_pds",
+    "AtprotoPersonalDataServer",
+  );
+  if (!ownerPdsService?.serviceEndpoint) {
+    return false;
+  }
+  let ownerPdsUrl: string;
+  try {
+    ownerPdsUrl = normalizeExternalApiBaseUrl(
+      ownerPdsService.serviceEndpoint,
+      "owner PDS endpoint",
+      { allowInsecureLocalhost: params.allowInsecureLocalhost },
+    );
+  } catch {
+    return false;
+  }
+
+  const repoDids = new Set<string>();
+  let cursor: string | undefined;
+  const seenCursors = new Set<string>();
+  let fetchedAnyPage = false;
+  for (let page = 0; page < maxDeclarationPages; page += 1) {
+    const url = new URL(`${ownerPdsUrl}/xrpc/com.atproto.repo.listRecords`);
+    url.searchParams.set("repo", params.ownerDid);
+    url.searchParams.set("collection", "org.tangled.repo.declaration");
+    url.searchParams.set("limit", "100");
+    if (cursor) {
+      url.searchParams.set("cursor", cursor);
+    }
+    let response: Response;
+    try {
+      response = await params.fetchImpl(url.toString(), {
+        headers: { accept: "application/json" },
+        redirect: "manual",
+        signal: AbortSignal.timeout(externalFetchTimeoutMs),
+      });
+    } catch {
+      return false;
+    }
+    if (!response.ok) {
+      return false;
+    }
+    const bytesResult = await readBoundedBytes(
+      response,
+      maxDeclarationPageBytes,
+      "owner repo declarations",
+    );
+    if (!bytesResult.ok) {
+      return false;
+    }
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(textDecoder.decode(bytesResult.value));
+    } catch {
+      return false;
+    }
+    const parsed = v.safeParse(ownerDeclarationListSchema, rawJson);
+    if (!parsed.success) {
+      return false;
+    }
+    fetchedAnyPage = true;
+    for (const record of parsed.output.records) {
+      if (record.value?.repo) {
+        repoDids.add(record.value.repo);
+      }
+    }
+    const nextCursor = parsed.output.cursor;
+    if (!nextCursor || nextCursor.length === 0 || seenCursors.has(nextCursor)) {
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+  if (!fetchedAnyPage) {
+    return false;
+  }
+  const doneMs = Date.now();
+  recordBoundedExpiry(
+    ownerDeclarationsCache,
+    params.ownerDid,
+    { repoDids, fetchedAtMs: doneMs, expiresAtMs: doneMs + ownerDeclarationCacheTtlMs },
+    maxOwnerDeclarationCacheEntries,
+    doneMs,
+  );
+  return repoDids.has(params.repoDid);
 }
 
 export type ParsedRepoIdentifier =
@@ -360,15 +523,33 @@ export async function resolveRepoFromManifest(params: {
   const ownerDid = manifest.declaration.owner;
   const repoName = manifest.declaration.name;
   const visibility: Visibility = manifest.visibility === "public" ? "public" : "private";
-  // Admission and admin checks only trust the resolved repo DID, never self-asserted declaration.owner
+  // Direct repo DID checks stay authoritative; owner DID admission requires a reciprocal declaration on the owner's PDS
   const isAdmin = params.adminDids?.includes(params.repoDid) ?? false;
-  const admitted =
+  let admitted =
     isAdmin ||
     isDidAllowedByAdmission({
       did: params.repoDid,
       admission: params.config.spindle.admission,
       allowedDids: params.config.spindle.allowedDids,
     });
+  if (!admitted && params.config.spindle.admission === "allowlist") {
+    const ownerAllowed =
+      (params.adminDids?.includes(ownerDid) ?? false) ||
+      isDidAllowedByAdmission({
+        did: ownerDid,
+        admission: params.config.spindle.admission,
+        allowedDids: params.config.spindle.allowedDids,
+      });
+    if (ownerAllowed) {
+      admitted = await verifyOwnerRepoDeclaration({
+        ownerDid,
+        repoDid: params.repoDid,
+        plcDirectoryUrl: params.config.spindle.plcDirectoryUrl,
+        fetchImpl,
+        allowInsecureLocalhost,
+      });
+    }
+  }
   if (!admitted) {
     return null;
   }

@@ -1,0 +1,88 @@
+version: 2.1
+
+parameters:
+  unici_dispatch:
+    type: boolean
+    default: false
+  unici_resource_class:
+    type: string
+    default: "m4pro.medium"
+  unici_server_url:
+    type: string
+    default: ""
+  unici_attempt_id:
+    type: string
+    default: ""
+  unici_claim_token:
+    type: string
+    default: ""
+  unici_project_slug:
+    type: string
+    default: ""
+  unici_commit_sha:
+    type: string
+    default: ""
+  unici_git_ref:
+    type: string
+    default: ""
+
+jobs:
+  run-attempt:
+    macos:
+      xcode: "16.4.0"
+    resource_class: << pipeline.parameters.unici_resource_class >>
+    environment:
+      UNICI_SERVER_URL: << pipeline.parameters.unici_server_url >>
+      UNICI_ATTEMPT_ID: << pipeline.parameters.unici_attempt_id >>
+      UNICI_CLAIM_TOKEN: << pipeline.parameters.unici_claim_token >>
+      UNICI_PROJECT_SLUG: << pipeline.parameters.unici_project_slug >>
+      UNICI_COMMIT_SHA: << pipeline.parameters.unici_commit_sha >>
+      UNICI_GIT_REF: << pipeline.parameters.unici_git_ref >>
+    steps:
+      - checkout
+      - run:
+          name: Run unici fallback attempt
+          command: |
+            set -euo pipefail
+            UNICI_RUNNER_DIR="$PWD"
+            if [[ ! "$UNICI_PROJECT_SLUG" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || [[ "$UNICI_PROJECT_SLUG" == *".."* ]]; then
+              echo "Invalid UNICI_PROJECT_SLUG" >&2
+              exit 1
+            fi
+            if [[ -n "${UNICI_COMMIT_SHA:-}" ]] && [[ ! "$UNICI_COMMIT_SHA" =~ ^[0-9a-fA-F]{7,64}$ ]]; then
+              echo "Invalid UNICI_COMMIT_SHA" >&2
+              exit 1
+            fi
+            if [[ -n "${UNICI_GIT_REF:-}" ]] && { [[ ! "$UNICI_GIT_REF" =~ ^[A-Za-z0-9][A-Za-z0-9/_.-]*$ ]] || [[ "$UNICI_GIT_REF" == *".."* ]]; }; then
+              echo "Invalid UNICI_GIT_REF" >&2
+              exit 1
+            fi
+            if ! command -v nix >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install --no-confirm
+            fi
+            if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then
+              . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+            fi
+            TARGET_DIR="$(mktemp -d)"
+            trap 'rm -rf "$TARGET_DIR"' EXIT
+            git init -q "$TARGET_DIR"
+            git -C "$TARGET_DIR" remote add origin "https://github.com/${UNICI_PROJECT_SLUG}.git"
+            TARGET_REF="${UNICI_COMMIT_SHA:-${UNICI_GIT_REF:-HEAD}}"
+            if ! git -C "$TARGET_DIR" fetch -q --depth=1 origin "$TARGET_REF"; then
+              git -C "$TARGET_DIR" fetch -q --depth=50 origin "${UNICI_GIT_REF:-HEAD}"
+              if [ -n "${UNICI_COMMIT_SHA:-}" ] && ! git -C "$TARGET_DIR" cat-file -e "${UNICI_COMMIT_SHA}^{commit}" 2>/dev/null; then
+                git -C "$TARGET_DIR" fetch -q --deepen=200 origin "${UNICI_GIT_REF:-HEAD}"
+              fi
+              if [ -n "${UNICI_COMMIT_SHA:-}" ] && ! git -C "$TARGET_DIR" cat-file -e "${UNICI_COMMIT_SHA}^{commit}" 2>/dev/null; then
+                git -C "$TARGET_DIR" fetch -q --unshallow origin "${UNICI_GIT_REF:-HEAD}"
+              fi
+            fi
+            git -C "$TARGET_DIR" checkout -q --detach "${UNICI_COMMIT_SHA:-FETCH_HEAD}"
+            cd "$TARGET_DIR"
+            nix run "path:${UNICI_RUNNER_DIR}" -- run-attempt
+
+workflows:
+  unici-fallback:
+    when: << pipeline.parameters.unici_dispatch >>
+    jobs:
+      - run-attempt

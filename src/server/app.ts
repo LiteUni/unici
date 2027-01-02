@@ -226,6 +226,24 @@ export function createApp(deps: AppDeps): Hono {
     deps.onError?.(error);
   };
 
+  const resolveInstallationIdForRepo = async (
+    repoFullName: string,
+    explicitInstallationId?: string | null,
+  ): Promise<string | null> => {
+    const candidate =
+      explicitInstallationId ??
+      deps.githubInstallationId ??
+      deps.config.githubApp?.installationId ??
+      null;
+    if (candidate) {
+      return candidate;
+    }
+    if (!githubAppTokens) {
+      return null;
+    }
+    return githubAppTokens.resolveRepoInstallationId(repoFullName);
+  };
+
   const projectChecksIfConfigured = async (params: {
     evaluation: Evaluation;
     builds: Build[];
@@ -242,11 +260,10 @@ export function createApp(deps: AppDeps): Hono {
       if (!githubBinding || githubBinding.platform !== "github" || !githubBinding.repoFullName) {
         return;
       }
-      const installationId =
-        deps.githubInstallationId ??
-        deps.config.githubApp?.installationId ??
-        githubBinding.installationId ??
-        null;
+      const installationId = await resolveInstallationIdForRepo(
+        githubBinding.repoFullName,
+        githubBinding.installationId,
+      );
       if (!installationId) {
         return;
       }
@@ -444,8 +461,10 @@ export function createApp(deps: AppDeps): Hono {
         if (fallbackPolicyCache.has(cacheKey)) {
           return fallbackPolicyCache.get(cacheKey) ?? null;
         }
-        const resolvedInstallationId =
-          installationId ?? deps.githubInstallationId ?? deps.config.githubApp?.installationId;
+        const resolvedInstallationId = await resolveInstallationIdForRepo(
+          repoFullName,
+          installationId,
+        );
         if (!resolvedInstallationId) {
           return null;
         }
@@ -464,8 +483,10 @@ export function createApp(deps: AppDeps): Hono {
 
   const defaultResolveTriggerContext: GithubWebhookDeps["resolveTriggerContext"] = githubAppTokens
     ? async ({ repoFullName, workflowRunId, installationId }) => {
-        const resolvedInstallationId =
-          installationId ?? deps.githubInstallationId ?? deps.config.githubApp?.installationId;
+        const resolvedInstallationId = await resolveInstallationIdForRepo(
+          repoFullName,
+          installationId,
+        );
         if (!resolvedInstallationId) {
           return { trigger: null, prNumber: null, isForkPr: true };
         }
@@ -498,10 +519,10 @@ export function createApp(deps: AppDeps): Hono {
           if (flakeLockCache.has(cacheKey)) {
             return flakeLockCache.get(cacheKey) ?? null;
           }
-          const installationId =
-            deps.githubInstallationId ??
-            deps.config.githubApp?.installationId ??
-            githubBinding.installationId;
+          const installationId = await resolveInstallationIdForRepo(
+            githubBinding.repoFullName,
+            githubBinding.installationId,
+          );
           if (!installationId) {
             return null;
           }

@@ -31,20 +31,24 @@ function makeBuild(index: number, overrides?: Partial<Build>): Build {
   };
 }
 
+async function createTestRsaPem(): Promise<string> {
+  const pair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  );
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+  return `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...pkcs8))}\n-----END PRIVATE KEY-----`;
+}
+
 describe("github checks facade", () => {
   it("caches GitHub App installation tokens and deduplicates concurrent refreshes", async () => {
-    const pair = await crypto.subtle.generateKey(
-      {
-        name: "RSASSA-PKCS1-v1_5",
-        modulusLength: 2048,
-        publicExponent: new Uint8Array([1, 0, 1]),
-        hash: "SHA-256",
-      },
-      true,
-      ["sign", "verify"],
-    );
-    const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
-    const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...pkcs8))}\n-----END PRIVATE KEY-----`;
+    const pem = await createTestRsaPem();
     let fetchCount = 0;
     const tokens = createGitHubAppTokenProvider({
       appId: "12345",
@@ -70,6 +74,38 @@ describe("github checks facade", () => {
     expect(b).toBe("ghs_test_token");
     expect(c).toBe("ghs_test_token");
     expect(fetchCount).toBe(1);
+  });
+
+  it("resolves and caches per-repo installation IDs and 404 misses", async () => {
+    const pem = await createTestRsaPem();
+    const calls: string[] = [];
+    const tokens = createGitHubAppTokenProvider({
+      appId: "12345",
+      privateKeyPem: pem,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.endsWith("/repos/acme/missing/installation")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        return new Response(JSON.stringify({ id: 777 }), { status: 200 });
+      },
+    });
+
+    const [first, second] = await Promise.all([
+      tokens.resolveRepoInstallationId("Acme/Widgets"),
+      tokens.resolveRepoInstallationId("acme/widgets"),
+    ]);
+    const third = await tokens.resolveRepoInstallationId("acme/widgets");
+    expect(first).toBe("777");
+    expect(second).toBe("777");
+    expect(third).toBe("777");
+    expect(await tokens.resolveRepoInstallationId("acme/missing")).toBeNull();
+    expect(await tokens.resolveRepoInstallationId("acme/missing")).toBeNull();
+    expect(calls).toEqual([
+      "https://api.github.com/repos/Acme/Widgets/installation",
+      "https://api.github.com/repos/acme/missing/installation",
+    ]);
   });
 
   it("emits individual check runs when <= 15 builds and system summaries when > 15", () => {

@@ -22,7 +22,7 @@ export type CacheConfig = v.InferOutput<typeof cacheConfigSchema>;
 
 export const providerConfigSchema = v.object({
   id: v.pipe(v.string(), v.minLength(1)),
-  kind: v.picklist(["circleci", "cirrus", "codemagic", "cnb"]),
+  kind: v.picklist(["circleci", "codemagic", "cnb"]),
   enabled: v.optional(v.boolean(), true),
   trustTiers: v.optional(v.array(v.picklist(["trusted_only", "ephemeral_sandboxed"])), [
     "trusted_only",

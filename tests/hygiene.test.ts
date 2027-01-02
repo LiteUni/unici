@@ -23,6 +23,7 @@ const ignoredDirs = new Set([
   ".jj",
   ".devenv",
   ".cloudflare",
+  ".vitest",
   "node_modules",
   "dist",
   "action/dist",

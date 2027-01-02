@@ -395,12 +395,20 @@ async function authorizeGithubOidc(
   let project = resolved.project;
   // Confirm GitHub default_branch before deriveOidcTrustTier runs so master repos are not treated as sandboxed
   if (resolved.autoCreated || project.defaultBranchConfirmed !== true) {
+    let installationId = deps.githubInstallationId ?? deps.config.githubApp?.installationId ?? null;
+    if (!installationId && deps.githubAppTokens) {
+      try {
+        installationId = await deps.githubAppTokens.resolveRepoInstallationId(repo);
+      } catch {
+        installationId = null;
+      }
+    }
     project = await confirmGitHubRepoMetadata({
       db: deps.db,
       project,
       repoFullName: repo,
       githubAppTokens: deps.githubAppTokens,
-      installationId: deps.githubInstallationId ?? deps.config.githubApp?.installationId ?? null,
+      installationId,
       apiBaseUrl: deps.githubApiBaseUrl,
       allowInsecureLocalhost: deps.allowInsecureLocalhost,
       fetchImpl: deps.fetchImpl,

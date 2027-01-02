@@ -164,6 +164,9 @@ describe("end-to-end server integration", () => {
           async getInstallationToken() {
             return "ghs_test_token";
           },
+          async resolveRepoInstallationId() {
+            return "42";
+          },
           clearCache() {},
         },
         githubInstallationId: "42",

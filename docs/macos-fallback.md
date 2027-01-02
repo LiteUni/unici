@@ -1,6 +1,6 @@
 # Cloud macOS fallback
 
-When a GitHub Actions macOS job fails due to a retryable infrastructure error (such as `runner_not_acquired`, `execution_timeout`, or `runner_lost`), `unici` can dispatch a replacement attempt to Cirrus CI, CircleCI, or Codemagic.
+When a GitHub Actions macOS job fails due to a retryable infrastructure error (such as `runner_not_acquired`, `execution_timeout`, or `runner_lost`), `unici` can dispatch a replacement attempt to CircleCI or Codemagic.
 
 ## 1. Create and install the GitHub App
 
@@ -18,8 +18,9 @@ Subscribe the app webhook to:
 - `push`
 - `pull_request`
 - `check_run`
+- `check_suite`
 
-Point the webhook URL to `https://<your-unici-host>/api/v1/webhooks/github` and set a webhook secret.
+Point the webhook URL to `https://<your-unici-host>/api/v1/webhooks/github` and set a webhook secret. Install the app on every account or organization you allow in `UNICI_ALLOWED_OWNERS`.
 
 ## 2. Configure the server
 
@@ -29,42 +30,30 @@ Set these environment variables (parsed by `loadServerConfig` in `src/server/con
 - `UNICI_ALLOWED_OWNERS`: comma-separated list or JSON array of allowed GitHub owners.
 - `UNICI_GITHUB_APP_ID`: GitHub App numeric ID.
 - `UNICI_GITHUB_APP_PRIVATE_KEY`: GitHub App PEM private key (`\n` escapes are normalized).
-- `UNICI_GITHUB_INSTALLATION_ID`: optional default installation ID.
+- `UNICI_GITHUB_INSTALLATION_ID`: optional default installation ID for single-account setups. Leave unset for multi-account setups so `unici` uses each webhook/binding installation ID or queries `GET /repos/{owner}/{repo}/installation` via `resolveRepoInstallationId` (`src/server/facades/github-checks.ts`).
 - `UNICI_GITHUB_WEBHOOK_SECRET`: secret configured on the GitHub App webhook.
 - `UNICI_CLAIM_SECRET`: HMAC secret used to sign worker claim tokens (generate with `unici keygen`).
 
-Configure cloud providers via `UNICI_PROVIDERS_JSON` and supply their token env vars alongside the deployment (for NixOS or container deployments, pass provider tokens via `UNICI_EXTRA_SECRETS_JSON` or secret env files).
+Configure cloud providers via `UNICI_PROVIDERS_JSON` and supply their token env vars alongside the deployment (for Workers deployments via workflow, pass provider tokens through `UNICI_EXTRA_SECRETS_JSON`; for NixOS or container deployments, use secret env files).
 
-Each entry matches `providerConfigSchema` (`src/server/config/config.ts`). Set `projects` (or `metadata.projects` as a comma-separated fallback) to scope a provider to specific repositories so one repo's failure never dispatches into another repo's CI pipeline. For `circleci`, when `projects` is omitted and `metadata.projectSlug` starts with `gh/` or `github/`, the scheduler infers the single repository after that prefix.
+Each entry matches `providerConfigSchema` (`src/server/config/config.ts`). Set `projects` (or `metadata.projects` as a comma-separated fallback) to scope a provider to specific repositories, or set `["*"]` to allow every repository admitted by `UNICI_ALLOWED_OWNERS`. When using a shared runner repository containing `.circleci/config.yml` and `codemagic.yaml`, set `metadata.runnerBranch` (for example `"master"`) so dispatches run the runner workflow from that branch while checking out the target repository and commit from `UNICI_PROJECT_SLUG` and `UNICI_COMMIT_SHA`.
 
 ```json
 [
-  {
-    "id": "cirrus-macos",
-    "kind": "cirrus",
-    "enabled": true,
-    "trustTiers": ["trusted_only"],
-    "systems": ["aarch64-darwin"],
-    "projects": ["acme/widgets"],
-    "tokenEnv": "CIRRUS_TOKEN",
-    "metadata": {
-      "repositoryId": "123456789",
-      "macosInstanceImage": "ghcr.io/cirruslabs/macos-sequoia-base:latest",
-      "priority": "20"
-    }
-  },
   {
     "id": "circleci-macos",
     "kind": "circleci",
     "enabled": true,
     "trustTiers": ["trusted_only"],
     "systems": ["aarch64-darwin"],
+    "projects": ["*"],
     "tokenEnv": "CIRCLECI_TOKEN",
     "metadata": {
-      "projectSlug": "gh/acme/widgets",
+      "projectSlug": "gh/acme/unici",
       "definitionId": "00000000-0000-0000-0000-000000000000",
+      "runnerBranch": "master",
       "resourceClassMacos": "m4pro.medium",
-      "priority": "30"
+      "priority": "20"
     }
   },
   {
@@ -73,18 +62,19 @@ Each entry matches `providerConfigSchema` (`src/server/config/config.ts`). Set `
     "enabled": true,
     "trustTiers": ["trusted_only"],
     "systems": ["aarch64-darwin"],
-    "projects": ["acme/widgets"],
+    "projects": ["*"],
     "tokenEnv": "CODEMAGIC_TOKEN",
     "metadata": {
       "appId": "codemagic-app-id",
       "workflowId": "unici-fallback",
+      "runnerBranch": "master",
       "priority": "40"
     }
   }
 ]
 ```
 
-Every provider receives `UNICI_SERVER_URL`, `UNICI_ATTEMPT_ID`, `UNICI_CLAIM_TOKEN`, `UNICI_PROJECT_SLUG`, `UNICI_COMMIT_SHA`, and `UNICI_GIT_REF` (Cirrus emits them in inline YAML and bootstraps checkout + Nix when `workerCommand` is unset; CircleCI sends `checkout.sha` and `unici_commit_sha` on `/pipeline/run`; Codemagic passes them in `environment.variables`).
+Provider APIs receive `UNICI_SERVER_URL`, `UNICI_ATTEMPT_ID`, `UNICI_CLAIM_TOKEN`, `UNICI_PROJECT_SLUG`, `UNICI_COMMIT_SHA`, and `UNICI_GIT_REF` (CircleCI passes them as pipeline parameters to `POST /api/v2/project/{projectSlug}/pipeline/run` with `config` and `checkout` pointing at `runnerBranch`; Codemagic passes them in `environment.variables` to `POST https://codemagic.io/api/v3/apps/{appId}/builds` with `workflow_id`).
 
 ## 3. Add `.unici.toml` to each repository
 
@@ -116,14 +106,16 @@ command = "swift test"
 
 When `[fallback].command` is set, `unici run-attempt` runs `sh -lc <command>` and reports exit status and logs directly without invoking Nix.
 
-## 4. Provider workflow setup
+## 4. Provider runner workflows
 
-- **Cirrus CI**: `createCirrusProvider` (`src/server/providers/cirrus.ts`) submits an inline `configOverride` via GraphQL that checks out `UNICI_COMMIT_SHA`, installs Nix with the Determinate Nix installer if missing, sources `nix-daemon.sh`, and runs `unici run-attempt`.
-- **CircleCI**: Define a pipeline matching `metadata.definitionId` that runs `unici run-attempt` with `UNICI_SERVER_URL=$unici_server_url`, `UNICI_ATTEMPT_ID=$unici_attempt_id`, and `UNICI_CLAIM_TOKEN=$unici_claim_token`.
-- **Codemagic**: Define a workflow matching `metadata.workflowId` that checks out `$UNICI_COMMIT_SHA` (fetching if shallow), ensures `nix` and `unici` are available, and runs `unici run-attempt`.
+This repository provides shared runner definitions that check out `UNICI_PROJECT_SLUG` at `UNICI_COMMIT_SHA` (or `UNICI_GIT_REF`), install Determinate Nix when missing, and execute `nix run "path:${UNICI_RUNNER_DIR}" -- run-attempt`:
+
+- **CircleCI** (`.circleci/config.yml`): Gate the `unici-fallback` workflow on `pipeline.parameters.unici_dispatch` so normal pushes do not consume credits. Create a pipeline definition referencing `.circleci/config.yml` and put its UUID in `metadata.definitionId`.
+- **Codemagic** (`codemagic.yaml`): Defines the `unici-fallback` workflow on `mac_mini_m2` without a `triggering` block so only API calls start builds. Connect the runner repository in Codemagic and put its app ID in `metadata.appId`.
 
 ## Troubleshooting
 
 - **Repository default branch treated as sandboxed**: `confirmGitHubRepoMetadata` (`src/server/ingest/github-projects.ts`) confirms `default_branch` via the GitHub REST API before `deriveOidcTrustTier` runs (`src/server/ingest/github-oidc.ts`). Verified webhooks also update `default_branch_confirmed` via `updateProjectDefaultBranch` (`src/server/db/repository.ts`). For private repositories, ensure `UNICI_GITHUB_APP_ID` and `UNICI_GITHUB_APP_PRIVATE_KEY` are configured.
-- **No eligible provider**: Check `projects` scoping, `systems`, `trustTiers`, and `provider_cooldowns` rows (`selectEligibleProviders` in `src/server/scheduler/router.ts`).
+- **No eligible provider**: Check `projects` scoping (or `["*"]`), `systems`, `trustTiers`, and `provider_cooldowns` rows (`selectEligibleProviders` in `src/server/scheduler/router.ts`).
 - **Synthetic fallback fails immediately**: Verify the repository either contains `flake.nix` or sets `[fallback].command` in `.unici.toml` (`runSyntheticFallbackAttempt` in `src/cli/commands/run-attempt.ts`).
+- **Tangled repo rejected by Spindle allowlist**: `UNICI_SPINDLE_ALLOWED_DIDS` accepts either the repo DID itself or the owner DID when the owner's PDS publishes a reciprocal `org.tangled.repo.declaration` record pointing to that repo DID (`verifyOwnerRepoDeclaration` in `src/server/facades/spindle/manifest.ts`).

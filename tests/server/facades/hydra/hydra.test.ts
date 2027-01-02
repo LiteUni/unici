@@ -460,8 +460,8 @@ describe("hydra routes", () => {
       });
       await createAttempt(db, {
         buildId: build2.id,
-        providerId: "cirrus",
-        runnerName: "cirrus-fallback-2",
+        providerId: "codemagic",
+        runnerName: "codemagic-fallback-2",
       });
 
       const locksByCommit = new Map<string, FlakeLock>([
@@ -582,7 +582,7 @@ describe("hydra routes", () => {
       const dashHtml = await (await app.request("/")).text();
       expect(dashHtml).toContain("Active build attempts");
       expect(dashHtml).toContain("Fallback");
-      expect(dashHtml).toContain("cirrus-fallback-2");
+      expect(dashHtml).toContain("codemagic-fallback-2");
     } finally {
       db.close();
     }
@@ -635,7 +635,7 @@ describe("hydra routes", () => {
         failureKind: "execution_timeout",
       });
       await onBuildTerminal(db, { buildId: slow.id, status: "aborted_infra" });
-      const lostAttempt = await createAttempt(db, { buildId: lost.id, providerId: "cirrus" });
+      const lostAttempt = await createAttempt(db, { buildId: lost.id, providerId: "codemagic" });
       await completeAttempt(db, {
         attemptId: lostAttempt.id,
         status: "infra_error",

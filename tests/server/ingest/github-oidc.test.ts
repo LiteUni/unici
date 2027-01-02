@@ -1092,7 +1092,7 @@ describe("github OIDC ingest and claim-token routes", () => {
 
     // Create fallback attempt on synthetic placeholder, append a log chunk, then expand-plan
     const placeholderId = planData.builds[0]!.id;
-    const attempt = await createAttempt(db, { buildId: placeholderId, providerId: "cirrus" });
+    const attempt = await createAttempt(db, { buildId: placeholderId, providerId: "codemagic" });
     const claimToken = await signClaimToken({
       attemptId: attempt.id,
       exp: Math.floor(Date.now() / 1000) + 600,
@@ -1204,7 +1204,10 @@ describe("github OIDC ingest and claim-token routes", () => {
     expect((await readLogChunks(db, { buildId: cachedBuild.id })).length).toBe(0);
 
     // Chunk/output-only /attempts/events without status cannot target another attempt's build
-    const otherAttempt = await createAttempt(db, { buildId: cachedBuild.id, providerId: "cirrus" });
+    const otherAttempt = await createAttempt(db, {
+      buildId: cachedBuild.id,
+      providerId: "codemagic",
+    });
     const crossAttemptChunkResp = await app.request("/api/v1/attempts/events", {
       method: "POST",
       headers: { "content-type": "application/json" },

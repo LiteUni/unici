@@ -1,7 +1,6 @@
 import type { ProviderConfig } from "../config/config.ts";
 import type { TrustTier } from "../../shared/protocol.ts";
 import { createCircleCiProvider, type CircleCiProviderConfig } from "./circleci.ts";
-import { createCirrusProvider, type CirrusProviderConfig } from "./cirrus.ts";
 import { createCnbProvider, type CnbProviderConfig } from "./cnb.ts";
 import { createCodemagicProvider, type CodemagicProviderConfig } from "./codemagic.ts";
 
@@ -40,7 +39,7 @@ export interface ProviderDispatchResult {
 
 export interface ComputeProvider {
   readonly id: string;
-  readonly kind: "circleci" | "cirrus" | "codemagic" | "cnb";
+  readonly kind: "circleci" | "codemagic" | "cnb";
   readonly capabilities: ProviderCapabilities;
   readonly trustTier: readonly TrustTier[];
   readonly allowedProjects?: readonly string[];
@@ -72,7 +71,6 @@ export class ProviderError extends Error {
 
 export type ComputeProviderConfig =
   | ({ kind: "circleci" } & CircleCiProviderConfig)
-  | ({ kind: "cirrus" } & CirrusProviderConfig)
   | ({ kind: "codemagic" } & CodemagicProviderConfig)
   | ({ kind: "cnb" } & CnbProviderConfig);
 
@@ -113,8 +111,6 @@ export function createProviderFromConfig(
   switch (config.kind) {
     case "circleci":
       return createCircleCiProvider({ ...config, fetchImpl: config.fetchImpl ?? fetchImpl });
-    case "cirrus":
-      return createCirrusProvider({ ...config, fetchImpl: config.fetchImpl ?? fetchImpl });
     case "codemagic":
       return createCodemagicProvider({ ...config, fetchImpl: config.fetchImpl ?? fetchImpl });
     case "cnb":
@@ -149,8 +145,15 @@ function inferAllowedProjects(config: ProviderConfig): string[] | undefined {
   const normalized = [
     ...new Set(explicit.map((entry) => entry.trim().toLowerCase()).filter((e) => e.length > 0)),
   ];
+  if (normalized.includes("*")) {
+    return undefined;
+  }
   if (normalized.length > 0) {
     return normalized;
+  }
+  // A shared runnerBranch pipeline serves multiple repositories rather than only projectSlug
+  if (config.metadata.runnerBranch?.trim()) {
+    return undefined;
   }
   if (config.kind === "circleci") {
     const slug = config.metadata.projectSlug?.trim() ?? "";
@@ -204,21 +207,9 @@ export function createProviderFromServerConfig(
         projectSlug,
         definitionId: config.metadata.definitionId,
         defaultBranch: config.metadata.defaultBranch,
+        runnerBranch: config.metadata.runnerBranch,
         resourceClassMacos: config.metadata.resourceClassMacos,
         resourceClassLinux: config.metadata.resourceClassLinux,
-      });
-    }
-    case "cirrus": {
-      const repositoryId = config.metadata.repositoryId;
-      if (!repositoryId) {
-        throw new Error(`Cirrus provider ${config.id} requires metadata.repositoryId`);
-      }
-      return createCirrusProvider({
-        ...common,
-        repositoryId,
-        defaultBranch: config.metadata.defaultBranch,
-        macosInstanceImage: config.metadata.macosInstanceImage,
-        linuxContainerImage: config.metadata.linuxContainerImage,
       });
     }
     case "codemagic": {
@@ -234,6 +225,7 @@ export function createProviderFromServerConfig(
         appId,
         workflowId,
         defaultBranch: config.metadata.defaultBranch,
+        runnerBranch: config.metadata.runnerBranch,
       });
     }
     case "cnb": {

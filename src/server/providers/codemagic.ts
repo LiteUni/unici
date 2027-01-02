@@ -11,9 +11,16 @@ import {
   type ProviderDispatchResult,
 } from "./provider.ts";
 
-const defaultCodemagicBaseUrl = "https://api.codemagic.io";
+const defaultCodemagicBaseUrl = "https://codemagic.io";
 
 const codemagicBuildResponseSchema = v.object({
+  data: v.optional(
+    v.nullable(
+      v.object({
+        id: v.pipe(v.string(), v.minLength(1)),
+      }),
+    ),
+  ),
   buildId: v.optional(v.pipe(v.string(), v.minLength(1))),
   id: v.optional(v.pipe(v.string(), v.minLength(1))),
 });
@@ -24,6 +31,7 @@ export interface CodemagicProviderConfig {
   appId: string;
   workflowId: string;
   defaultBranch?: string;
+  runnerBranch?: string;
   trustTier?: readonly TrustTier[];
   capabilities?: ProviderCapabilities;
   allowedProjects?: readonly string[];
@@ -65,15 +73,19 @@ export function createCodemagicProvider(config: CodemagicProviderConfig): Comput
 
     async dispatch(request: ProviderDispatchRequest): Promise<ProviderDispatchResult> {
       const workerEnv = buildWorkerEnv(request);
-      const branch = request.gitRef?.startsWith("refs/heads/")
-        ? request.gitRef.slice("refs/heads/".length)
-        : (config.defaultBranch ?? "main");
+      const runnerBranch = config.runnerBranch?.trim();
+      const branch =
+        runnerBranch && runnerBranch.length > 0
+          ? runnerBranch
+          : request.gitRef?.startsWith("refs/heads/")
+            ? request.gitRef.slice("refs/heads/".length)
+            : (config.defaultBranch ?? "main");
       const response = await fetchImpl(`${baseUrl}/api/v3/apps/${appId}/builds`, {
         method: "POST",
         redirect: "manual",
         headers,
         body: JSON.stringify({
-          workflowId: config.workflowId,
+          workflow_id: config.workflowId,
           branch,
           environment: {
             variables: workerEnv,
@@ -89,7 +101,7 @@ export function createCodemagicProvider(config: CodemagicProviderConfig): Comput
       }
       const parsed = v.safeParse(codemagicBuildResponseSchema, await response.json());
       const externalRunId = parsed.success
-        ? (parsed.output.buildId ?? parsed.output.id)
+        ? (parsed.output.data?.id ?? parsed.output.buildId ?? parsed.output.id)
         : undefined;
       if (!externalRunId) {
         throw new ProviderError({
