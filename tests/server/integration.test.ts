@@ -922,7 +922,7 @@ systems = ["aarch64-darwin"]
         ws.addEventListener("message", (event) => {
           const decoded = decodeAtprotoEventFrame(new Uint8Array(event.data as ArrayBuffer));
           received.push(decoded);
-          if (decoded.header.t === "#data" && decoded.body.content === "backfill-line\n") {
+          if (decoded.header.t === "#data" && decoded.body.content === "backfill-line") {
             void handle.logStreamHub.broadcast(buildPipelineChannelKey(evalId), {
               type: "data",
               cursor: 2,
@@ -930,7 +930,7 @@ systems = ["aarch64-darwin"]
               chunk: "live-node-line\n",
             });
           }
-          if (decoded.header.t === "#data" && decoded.body.content === "live-node-line\n") {
+          if (decoded.header.t === "#data" && decoded.body.content === "live-node-line") {
             clearTimeout(timer);
             ws.close(1000, "done");
             resolveDone();
@@ -938,8 +938,8 @@ systems = ["aarch64-darwin"]
         });
       });
 
-      expect(received.some((frame) => frame.body.content === "backfill-line\n")).toBe(true);
-      expect(received.some((frame) => frame.body.content === "live-node-line\n")).toBe(true);
+      expect(received.some((frame) => frame.body.content === "backfill-line")).toBe(true);
+      expect(received.some((frame) => frame.body.content === "live-node-line")).toBe(true);
     } finally {
       await handle.close();
       await rm(tempDir, { recursive: true, force: true });

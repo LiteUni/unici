@@ -46,6 +46,7 @@ import {
   upsertJobset,
 } from "../db/repository.ts";
 import type { GitHubAppTokenProvider } from "../facades/github-checks.ts";
+import { assignWorkflowsAndSteps, isTerminalEvaluationStatus } from "../facades/spindle/mapping.ts";
 import { readBoundedJsonBody } from "../http/body.ts";
 import { confirmGitHubRepoMetadata, resolveGitHubProject } from "./github-projects.ts";
 import type { ComputeProvider } from "../providers/provider.ts";
@@ -443,6 +444,168 @@ interface LogQuotaTracker {
   buildBytes: Map<string, number>;
 }
 
+async function lookupLightBuildStep(
+  db: SqlDatabase,
+  evaluationId: string,
+  buildId: string,
+  attemptNo?: number,
+): Promise<{ workflow: string; step: number } | null> {
+  const rows = await db.all<{
+    id: string;
+    attr_path: string;
+    system: string;
+    status: BuildStatus;
+    created_at: number;
+    finished_at: number | null;
+  }>(
+    "SELECT id, attr_path, system, status, created_at, finished_at FROM builds WHERE evaluation_id = ?",
+    [evaluationId],
+  );
+  if (rows.length === 0) {
+    return null;
+  }
+  const plan = assignWorkflowsAndSteps(
+    rows.map((row) => ({
+      id: row.id,
+      attrPath: row.attr_path,
+      system: row.system,
+      status: row.status,
+      createdAt: row.created_at,
+      finishedAt: row.finished_at,
+    })),
+  );
+  const assignment = plan.stepByBuildId.get(buildId);
+  if (!assignment) {
+    return null;
+  }
+  const isSingleBuildWorkflow =
+    !plan.collapsed && (plan.buildsByWorkflowId.get(assignment.workflowId)?.length ?? 0) === 1;
+  return {
+    workflow: assignment.workflowId,
+    step:
+      isSingleBuildWorkflow && attemptNo !== undefined && attemptNo > 1
+        ? attemptNo
+        : assignment.step,
+  };
+}
+
+function resolveAttemptStep(
+  workflowPlan: ReturnType<typeof assignWorkflowsAndSteps>,
+  buildId: string,
+  attemptNo: number,
+): { workflow?: string; step?: number } {
+  const assignment = workflowPlan.stepByBuildId.get(buildId);
+  if (!assignment) {
+    return {};
+  }
+  const isSingleBuildWorkflow =
+    !workflowPlan.collapsed &&
+    (workflowPlan.buildsByWorkflowId.get(assignment.workflowId)?.length ?? 0) === 1;
+  return {
+    workflow: assignment.workflowId,
+    step: isSingleBuildWorkflow && attemptNo > 1 ? attemptNo : assignment.step,
+  };
+}
+
+async function emitAttributedLogChunksBatch(params: {
+  deps: GithubIngestDeps;
+  evaluationId: string;
+  stream: "stdout" | "stderr" | "system";
+  timestamp: number;
+  quota: LogQuotaTracker;
+  entries: readonly {
+    buildId: string;
+    attemptId: string | null;
+    chunk: string;
+    workflow?: string;
+    step?: number;
+  }[];
+}): Promise<number> {
+  if (params.entries.length === 0) {
+    return 0;
+  }
+  const distinctBuildIds = [...new Set(params.entries.map((entry) => entry.buildId))];
+  const [evalBytes, ...fetchedBuildBytes] = await Promise.all([
+    params.quota.evalBytes !== null
+      ? Promise.resolve(params.quota.evalBytes)
+      : getEvaluationLogBytes(params.deps.db, params.evaluationId),
+    ...distinctBuildIds.map((buildId) => {
+      const cached = params.quota.buildBytes.get(buildId);
+      return cached !== undefined
+        ? Promise.resolve(cached)
+        : getBuildLogBytes(params.deps.db, buildId);
+    }),
+  ]);
+  const buildTotals = new Map<string, number>();
+  for (let i = 0; i < distinctBuildIds.length; i += 1) {
+    buildTotals.set(distinctBuildIds[i]!, fetchedBuildBytes[i] ?? 0);
+  }
+  let nextEvalBytes = evalBytes;
+  const rowsToInsert: Array<{
+    buildId: string;
+    attemptId: string | null;
+    stream: "stdout" | "stderr" | "system";
+    payload: string;
+  }> = [];
+  const frameMeta: Array<{
+    slice: string;
+    workflow?: string;
+    step?: number;
+  }> = [];
+
+  for (const entry of params.entries) {
+    const entryBytes = textEncoder.encode(entry.chunk).byteLength;
+    const nextBuildBytes = (buildTotals.get(entry.buildId) ?? 0) + entryBytes;
+    if (nextBuildBytes > maxBuildLogBytes) {
+      throw new LogQuotaExceededError(`build log quota exceeded (${maxBuildLogBytes} bytes)`);
+    }
+    nextEvalBytes += entryBytes;
+    if (nextEvalBytes > maxEvaluationLogBytes) {
+      throw new LogQuotaExceededError(
+        `evaluation log quota exceeded (${maxEvaluationLogBytes} bytes)`,
+      );
+    }
+    buildTotals.set(entry.buildId, nextBuildBytes);
+    for (const slice of splitUtf8Chunks(entry.chunk, maxLogChunkBytes)) {
+      rowsToInsert.push({
+        buildId: entry.buildId,
+        attemptId: entry.attemptId,
+        stream: params.stream,
+        payload: slice,
+      });
+      frameMeta.push({
+        slice,
+        ...(entry.workflow !== undefined ? { workflow: entry.workflow } : {}),
+        ...(entry.step !== undefined ? { step: entry.step } : {}),
+      });
+    }
+  }
+
+  const chunkIds = await appendLogChunksBatch(params.deps.db, rowsToInsert);
+  for (const [buildId, total] of buildTotals) {
+    params.quota.buildBytes.set(buildId, total);
+  }
+  params.quota.evalBytes = nextEvalBytes;
+
+  const frames: SpindleLogFrame[] = frameMeta.map((meta, index) => ({
+    type: "data",
+    cursor: chunkIds[index] ?? 0,
+    stream: params.stream,
+    chunk: meta.slice,
+    timestamp: params.timestamp,
+    ...(meta.workflow !== undefined ? { workflow: meta.workflow } : {}),
+    ...(meta.step !== undefined ? { step: meta.step } : {}),
+  }));
+  if (params.deps.onLogFrames) {
+    await params.deps.onLogFrames(params.evaluationId, frames);
+  } else if (params.deps.onLogFrame) {
+    for (const frame of frames) {
+      await params.deps.onLogFrame(params.evaluationId, frame);
+    }
+  }
+  return params.entries.length;
+}
+
 async function emitLogChunks(params: {
   deps: GithubIngestDeps;
   buildId: string;
@@ -452,6 +615,7 @@ async function emitLogChunks(params: {
   chunk: string;
   timestamp: number;
   workflow?: string;
+  step?: number;
   quota?: LogQuotaTracker;
 }): Promise<number> {
   const totalBytes = textEncoder.encode(params.chunk).byteLength;
@@ -504,6 +668,7 @@ async function emitLogChunks(params: {
     chunk: slice,
     timestamp: params.timestamp,
     ...(params.workflow !== undefined ? { workflow: params.workflow } : {}),
+    ...(params.step !== undefined ? { step: params.step } : {}),
   }));
   if (params.deps.onLogFrames) {
     await params.deps.onLogFrames(params.evaluationId, frames);
@@ -513,6 +678,150 @@ async function emitLogChunks(params: {
     }
   }
   return chunkIds[chunkIds.length - 1] ?? 0;
+}
+
+function extractNixStoreDrvPath(line: string): string | null {
+  let searchFrom = 0;
+  while (searchFrom < line.length) {
+    const start = line.indexOf("/nix/store/", searchFrom);
+    if (start === -1) {
+      return null;
+    }
+    const end = line.indexOf(".drv", start + "/nix/store/".length);
+    if (end === -1) {
+      return null;
+    }
+    const candidate = line.slice(start, end + ".drv".length);
+    if (!candidate.includes(" ") && !candidate.includes("'") && !candidate.includes('"')) {
+      return candidate;
+    }
+    searchFrom = start + "/nix/store/".length;
+  }
+  return null;
+}
+
+function stripVersionSuffix(nixName: string): string {
+  const parts = nixName.split("-");
+  if (parts.length < 2) {
+    return nixName;
+  }
+  const last = parts[parts.length - 1]!;
+  const firstCode = last.charCodeAt(0);
+  if (firstCode >= 48 && firstCode <= 57) {
+    return parts.slice(0, -1).join("-");
+  }
+  return nixName;
+}
+
+function buildUniqueLogPrefixMap(builds: readonly Build[]): Map<string, Build> {
+  const candidates = builds.filter((build) => !build.isCached && build.status !== "cached");
+  const pool = candidates.length > 0 ? candidates : builds;
+  const counts = new Map<string, Build[]>();
+  const addKey = (key: string, build: Build) => {
+    if (key.length === 0) {
+      return;
+    }
+    const group = counts.get(key) ?? [];
+    if (!group.includes(build)) {
+      group.push(build);
+      counts.set(key, group);
+    }
+  };
+  for (const build of pool) {
+    addKey(build.nixName, build);
+    addKey(stripVersionSuffix(build.nixName), build);
+  }
+  const unique = new Map<string, Build>();
+  for (const [key, group] of counts) {
+    if (group.length === 1) {
+      unique.set(key, group[0]!);
+    }
+  }
+  return unique;
+}
+
+function attributeChunkToBuilds(params: {
+  chunk: string;
+  builds: readonly Build[];
+  buildByDrv: ReadonlyMap<string, Build>;
+}): Array<{ build: Build; chunk: string }> {
+  const { chunk, builds, buildByDrv } = params;
+  if (builds.length === 0) {
+    return [];
+  }
+  if (builds.length === 1) {
+    return [{ build: builds[0]!, chunk }];
+  }
+  const fallbackBuild =
+    builds.find((build) => build.status === "failed_build" || build.status === "aborted_infra") ??
+    builds.find((build) => !build.isCached && build.status !== "cached") ??
+    builds[0]!;
+  const prefixMap = buildUniqueLogPrefixMap(builds);
+  const rawLines = chunk.split("\n");
+  const hasTrailingNewline = rawLines.length > 1 && rawLines[rawLines.length - 1] === "";
+  if (hasTrailingNewline) {
+    rawLines.pop();
+  }
+
+  const groups: Array<{ build: Build; lines: string[] }> = [];
+  let activeBuild = fallbackBuild;
+
+  for (const line of rawLines) {
+    let matched: Build | undefined;
+    if (line.startsWith("@nix ")) {
+      try {
+        const payload = JSON.parse(line.slice("@nix ".length)) as {
+          drv?: unknown;
+          drvPath?: unknown;
+          fields?: unknown;
+        };
+        if (typeof payload.drvPath === "string") {
+          matched = buildByDrv.get(payload.drvPath);
+        } else if (typeof payload.drv === "string") {
+          matched = buildByDrv.get(payload.drv);
+        } else if (Array.isArray(payload.fields)) {
+          for (const field of payload.fields) {
+            if (typeof field === "string") {
+              const drv = extractNixStoreDrvPath(field);
+              if (drv && buildByDrv.has(drv)) {
+                matched = buildByDrv.get(drv);
+                break;
+              }
+            }
+          }
+        }
+      } catch {
+        // Leave unparseable @nix lines on the active build
+      }
+    } else {
+      const drv = extractNixStoreDrvPath(line);
+      if (drv && buildByDrv.has(drv)) {
+        matched = buildByDrv.get(drv);
+      } else {
+        const sepIdx = line.indexOf("> ");
+        if (sepIdx > 0 && sepIdx <= 80) {
+          const prefix = line.slice(0, sepIdx).trim();
+          matched = prefixMap.get(prefix);
+        }
+      }
+    }
+
+    const lineBuild = matched ?? activeBuild;
+    if (matched) {
+      activeBuild = matched;
+    }
+    const lastGroup = groups[groups.length - 1];
+    if (lastGroup && lastGroup.build.id === lineBuild.id) {
+      lastGroup.lines.push(line);
+    } else {
+      groups.push({ build: lineBuild, lines: [line] });
+    }
+  }
+
+  return groups.map((group, index) => ({
+    build: group.build,
+    chunk: group.lines.join("\n") + (hasTrailingNewline || index < groups.length - 1 ? "\n" : ""),
+  }));
 }
 
 function deriveEvaluationStatusFromBuilds(builds: readonly Build[]): Evaluation["status"] {
@@ -1040,6 +1349,7 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
     const existingBuilds = await listBuildsForEvaluation(deps.db, evaluation.id);
     const buildById = new Map(existingBuilds.map((b) => [b.id, b]));
     const buildByDrv = new Map(existingBuilds.map((b) => [b.drvPath, b]));
+    const workflowPlan = assignWorkflowsAndSteps(existingBuilds);
     const validAttemptCache = new Map<string, string | null>();
     const lookupValidAttemptId = async (
       attemptId: string | undefined,
@@ -1107,20 +1417,37 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
             evalEventsRecorded += 1;
           }
           if (event.chunk && event.chunk.length > 0) {
-            const singleBuild = existingBuilds.length === 1 ? existingBuilds[0] : undefined;
-            if (singleBuild) {
-              const validAttemptId = await lookupValidAttemptId(event.attemptId, singleBuild.id);
-              await emitLogChunks({
-                deps,
-                buildId: singleBuild.id,
-                evaluationId: evaluation.id,
-                attemptId: validAttemptId,
-                stream: event.stream,
+            if (existingBuilds.length > 0) {
+              const attributed = attributeChunkToBuilds({
                 chunk: event.chunk,
+                builds: existingBuilds,
+                buildByDrv,
+              });
+              const batchEntries: Array<{
+                buildId: string;
+                attemptId: string | null;
+                chunk: string;
+                workflow?: string;
+                step?: number;
+              }> = [];
+              for (const entry of attributed) {
+                const validAttemptId = await lookupValidAttemptId(event.attemptId, entry.build.id);
+                const assignment = workflowPlan.stepByBuildId.get(entry.build.id);
+                batchEntries.push({
+                  buildId: entry.build.id,
+                  attemptId: validAttemptId,
+                  chunk: entry.chunk,
+                  ...(assignment ? { workflow: assignment.workflowId, step: assignment.step } : {}),
+                });
+              }
+              appendedChunks += await emitAttributedLogChunksBatch({
+                deps,
+                evaluationId: evaluation.id,
+                stream: event.stream,
                 timestamp,
                 quota,
+                entries: batchEntries,
               });
-              appendedChunks += 1;
             } else if (deps.onLogFrame) {
               await deps.onLogFrame(evaluation.id, {
                 type: "data",
@@ -1146,6 +1473,7 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
           await recordAttemptHeartbeat(deps.db, { attemptId: validAttemptId, timestamp });
         }
         if (event.chunk && event.chunk.length > 0) {
+          const assignment = workflowPlan.stepByBuildId.get(targetBuild.id);
           await emitLogChunks({
             deps,
             buildId: targetBuild.id,
@@ -1154,6 +1482,8 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
             stream: event.stream,
             chunk: event.chunk,
             timestamp,
+            workflow: assignment?.workflowId,
+            step: assignment?.step,
             quota,
           });
           appendedChunks += 1;
@@ -1383,6 +1713,33 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
     }
     const builds = await listBuildsForEvaluation(deps.db, evaluation.id);
     const updatedEval = (await getEvaluationById(deps.db, evaluation.id)) ?? evaluation;
+    if (
+      !isTerminalEvaluationStatus(evaluation.status) &&
+      isTerminalEvaluationStatus(updatedEval.status) &&
+      deps.onLogFrame
+    ) {
+      const terminalBuild =
+        (body.buildId !== undefined ? builds.find((b) => b.id === body.buildId) : undefined) ??
+        builds[builds.length - 1];
+      const terminalPlan = terminalBuild ? assignWorkflowsAndSteps(builds) : null;
+      const terminalStep =
+        terminalBuild && terminalPlan
+          ? terminalPlan.stepByBuildId.get(terminalBuild.id)
+          : undefined;
+      await deps.onLogFrame(evaluation.id, {
+        type: "control",
+        state: "eof",
+        outcome: updatedEval.status === "succeeded" ? "success" : "failed",
+        ...(terminalStep
+          ? {
+              workflow: terminalStep.workflowId,
+              step: terminalStep.step,
+              kind: "user",
+              message: terminalBuild?.nixName ?? terminalBuild?.attrPath ?? "Step completed",
+            }
+          : {}),
+      });
+    }
     await deps.onEvaluationUpdated?.({
       evaluation: updatedEval,
       builds,
@@ -1726,6 +2083,7 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
     const existingBuilds = await listBuildsForEvaluation(deps.db, evaluation.id);
     const buildById = new Map(existingBuilds.map((b) => [b.id, b]));
     const buildByDrv = new Map(existingBuilds.map((b) => [b.drvPath, b]));
+    const workflowPlan = assignWorkflowsAndSteps(existingBuilds);
     for (const event of parsed.output.events) {
       const targetBuild = event.buildId
         ? buildById.get(event.buildId)
@@ -1775,6 +2133,11 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
           continue;
         }
         if (event.chunk && event.chunk.length > 0) {
+          const targetStep = resolveAttemptStep(
+            workflowPlan,
+            targetBuild.id,
+            attemptRow.attempt_no,
+          );
           await emitLogChunks({
             deps,
             buildId: targetBuild.id,
@@ -1783,7 +2146,8 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
             stream: event.stream,
             chunk: event.chunk,
             timestamp,
-            workflow: targetBuild.attrPath.replaceAll("/", ":"),
+            workflow: targetStep.workflow ?? targetBuild.attrPath.replaceAll("/", ":"),
+            step: targetStep.step,
             quota,
           });
           appendedChunks += 1;
@@ -1924,6 +2288,12 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
     const build = await getBuildById(deps.db, attemptRow.build_id);
     if (build && parsed.output.logChunk && parsed.output.logChunk.length > 0) {
       try {
+        const targetStep = await lookupLightBuildStep(
+          deps.db,
+          build.evaluationId,
+          build.id,
+          attemptRow.attempt_no,
+        );
         await emitLogChunks({
           deps,
           buildId: build.id,
@@ -1932,6 +2302,8 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
           stream: parsed.output.stream,
           chunk: parsed.output.logChunk,
           timestamp,
+          workflow: targetStep?.workflow,
+          step: targetStep?.step,
         });
       } catch (error) {
         if (error instanceof LogQuotaExceededError) {
@@ -2019,6 +2391,12 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
     const finishedAt = body.finishedAt ?? Date.now();
     if (body.logChunk && body.logChunk.length > 0) {
       try {
+        const targetStep = await lookupLightBuildStep(
+          deps.db,
+          evaluation.id,
+          build.id,
+          attemptRow.attempt_no,
+        );
         await emitLogChunks({
           deps,
           buildId: build.id,
@@ -2027,6 +2405,8 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
           stream: body.status === "succeeded" ? "stdout" : "stderr",
           chunk: body.logChunk,
           timestamp: finishedAt,
+          workflow: targetStep?.workflow,
+          step: targetStep?.step,
         });
       } catch (error) {
         if (error instanceof LogQuotaExceededError) {
@@ -2191,16 +2571,24 @@ export function createGithubIngestRoutes(deps: GithubIngestDeps): Hono {
       evaluation.id,
     ]);
     if (isEvalTerminal && deps.onLogFrame) {
+      const terminalStep = resolveAttemptStep(
+        assignWorkflowsAndSteps(builds),
+        build.id,
+        attemptRow.attempt_no,
+      );
       // Emit eof only once the evaluation finishes so Attempt #1 -> #2 log streams stay stitched
       await deps.onLogFrame(evaluation.id, {
         type: "control",
         state: "eof",
-        outcome:
-          nextEvalStatus === "succeeded"
-            ? "success"
-            : nextEvalStatus === "cancelled"
-              ? "cancelled"
-              : "failure",
+        outcome: nextEvalStatus === "succeeded" ? "success" : "failed",
+        ...(terminalStep.workflow !== undefined && terminalStep.step !== undefined
+          ? {
+              workflow: terminalStep.workflow,
+              step: terminalStep.step,
+              kind: "user",
+              message: `Attempt #${attemptRow.attempt_no} · ${attempt?.providerId ?? "runner"}`,
+            }
+          : {}),
       });
     }
     const updatedEval = (await getEvaluationById(deps.db, evaluation.id)) ?? evaluation;

@@ -20,12 +20,18 @@ import {
 } from "./db/repository.ts";
 import type { LogStreamHub, LogStreamUpgradeHandler } from "./do/log-stream.ts";
 import {
+  createGitHubActionsJobHydrator,
+  parseGitHubActionsJobDrvPath,
+  type GitHubActionsJobHydrator,
+} from "./facades/github-actions-logs.ts";
+import {
   createGitHubAppTokenProvider,
   fetchGitHubRepoFileText,
   fetchWorkflowRunTriggerContext,
   projectEvaluationChecks,
   type GitHubAppTokenProvider,
 } from "./facades/github-checks.ts";
+import { extractRepoFullNameFromUrl } from "./http/url.ts";
 import { createHydraRoutes, type HydraRouteDeps } from "./facades/hydra/hydra.ts";
 import type { DidKeyResolver } from "./facades/spindle/auth.ts";
 import {
@@ -64,6 +70,7 @@ export interface AppDeps {
   caches?: readonly BinaryCache[];
   providers?: readonly ComputeProvider[];
   githubAppTokens?: GitHubAppTokenProvider;
+  gitHubJobHydrator?: GitHubActionsJobHydrator;
   githubInstallationId?: string;
   oidcJwksUrl?: string;
   fetchImpl?: typeof fetch;
@@ -357,7 +364,16 @@ export function createApp(deps: AppDeps): Hono {
     ? async (evaluationId: string, frame: SpindleLogFrame) => {
         const channelKey = buildPipelineChannelKey(evaluationId);
         if (frame.type === "control" && frame.state === "eof") {
-          await deps.logStreamHub!.closeChannel(channelKey, frame.message);
+          const hasTerminalStep =
+            frame.outcome !== undefined && frame.workflow !== undefined && frame.step !== undefined;
+          if (hasTerminalStep) {
+            await deps.logStreamHub!.broadcast(channelKey, frame);
+          }
+          await deps.logStreamHub!.closeChannel(
+            channelKey,
+            frame.message,
+            hasTerminalStep ? { notifyFrame: false } : undefined,
+          );
           return;
         }
         await deps.logStreamHub!.broadcast(channelKey, frame);
@@ -572,6 +588,10 @@ export function createApp(deps: AppDeps): Hono {
         }
       : undefined);
 
+  const gitHubJobHydrator =
+    deps.gitHubJobHydrator ??
+    (githubAppTokens ? createGitHubActionsJobHydrator({ fetchImpl: deps.fetchImpl }) : undefined);
+
   app.route(
     "/",
     createSpindleRoutes({
@@ -587,6 +607,45 @@ export function createApp(deps: AppDeps): Hono {
       getRepo: deps.getSpindleRepo,
       onCatchupSync: onSpindleCatchupSync,
       onCatchupError: reportError,
+      hydrateGitHubJob:
+        githubAppTokens && gitHubJobHydrator
+          ? async ({ project, bindings, build }) => {
+              if (!build.drvPath) {
+                return null;
+              }
+              const parsedJob = parseGitHubActionsJobDrvPath(build.drvPath);
+              if (!parsedJob) {
+                return null;
+              }
+              const githubBinding = bindings.find(
+                (binding) => binding.platform === "github" && binding.repoFullName !== null,
+              );
+              const repoFullName =
+                (githubBinding?.platform === "github" ? githubBinding.repoFullName : null) ??
+                (project.forge === "github"
+                  ? (extractRepoFullNameFromUrl(project.repoUrl) ?? project.slug)
+                  : null);
+              if (!repoFullName) {
+                return null;
+              }
+              const installationId = await resolveInstallationIdForRepo(
+                repoFullName,
+                githubBinding?.platform === "github" ? githubBinding.installationId : null,
+              );
+              if (!installationId) {
+                return null;
+              }
+              const token = await githubAppTokens.getInstallationToken(installationId);
+              return gitHubJobHydrator.hydrate({
+                repoFullName,
+                runId: parsedJob.runId,
+                runAttempt: parsedJob.runAttempt,
+                jobKey: parsedJob.jobKey,
+                buildCreatedAtMs: build.createdAt,
+                token,
+              });
+            }
+          : undefined,
       onApprove: async ({ evaluation, project, approved }) => {
         if (!approved) {
           return;

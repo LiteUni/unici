@@ -64,10 +64,38 @@ describe("InMemoryLogStreamHub", () => {
       { op: 1, t: "#data" },
       { op: 1, t: "#data" },
       { op: 1, t: "#data" },
-      { op: 1, t: "#control" },
     ]);
-    expect(decodedBinary[0]?.body.content).toBe("attempt-1 line\n");
-    expect(decodedBinary[3]?.body).toMatchObject({ status: "end", content: "finished" });
+    expect(decodedBinary[0]?.body).toMatchObject({ content: "attempt-1 line", stream: "stdout" });
+    expect(decodedBinary[1]?.body).toMatchObject({
+      content: "switching to fallback attempt #2",
+      stream: "stdout",
+    });
+    expect(decodedBinary[2]?.body).toMatchObject({ content: "attempt-2 line", stream: "stdout" });
+  });
+
+  it("splits multi-line data frames per line and normalizes outcome enum on CBOR encoding", async () => {
+    const hub = new InMemoryLogStreamHub();
+    const binaryReceived: Uint8Array[] = [];
+    hub.subscribeBinary("pipeline:eval-multi", (bytes) => binaryReceived.push(bytes));
+
+    await hub.broadcastBatch("pipeline:eval-multi", [
+      { type: "data", cursor: 1, stream: "stderr", chunk: "\uFEFFerr-1\r\nerr-2\n" },
+      { type: "control", state: "eof", workflow: "tests", step: 2, outcome: "failure" },
+    ]);
+
+    const decoded = binaryReceived.map(decodeCborFrame);
+    expect(decoded).toHaveLength(3);
+    expect(decoded[0]?.body).toMatchObject({ content: "err-1", stream: "stderr", step: 1 });
+    expect(decoded[1]?.body).toMatchObject({ content: "err-2", stream: "stderr", step: 1 });
+    expect(decoded[2]?.header).toEqual({ op: 1, t: "#control" });
+    expect(decoded[2]?.body).toMatchObject({
+      workflow: "tests",
+      step: 2,
+      status: "end",
+      kind: "system",
+      content: "Step completed",
+      outcome: "failed",
+    });
   });
 });
 
@@ -156,12 +184,20 @@ describe("LogStreamDO", () => {
       { op: 1, t: "#data" },
       { op: 1, t: "#control" },
     ]);
-    expect(firstFrames[0]?.body).toMatchObject({ status: "start", kind: "system" });
-    expect(firstFrames[1]?.body.content).toBe("old-1\n");
-    expect(firstFrames[2]?.body).toMatchObject({ status: "start", kind: "system" });
+    expect(firstFrames[0]?.body).toMatchObject({
+      status: "start",
+      kind: "system",
+      content: "Step started",
+    });
+    expect(firstFrames[1]?.body).toMatchObject({ content: "old-1", stream: "stdout" });
+    expect(firstFrames[2]?.body).toMatchObject({
+      status: "start",
+      kind: "system",
+      content: "Step started",
+    });
 
     const secondFrames = secondServer.sent.map(decodeCborFrame);
-    expect(secondFrames[1]?.body.content).toBe("old-2\n");
+    expect(secondFrames[1]?.body).toMatchObject({ content: "old-2", stream: "stdout" });
 
     firstServer.failOnSend = true;
     await hub.broadcast(channel, {
@@ -173,7 +209,7 @@ describe("LogStreamDO", () => {
     expect(firstServer.closes).toEqual([{ code: 1011, reason: "send failed" }]);
     const liveFrame = decodeCborFrame(secondServer.sent[secondServer.sent.length - 1]!);
     expect(liveFrame.header).toEqual({ op: 1, t: "#data" });
-    expect(liveFrame.body.content).toBe("attempt-2-live\n");
+    expect(liveFrame.body).toMatchObject({ content: "attempt-2-live", stream: "stdout" });
 
     await entry.doInstance.webSocketClose(secondServer, 1006, "abnormal", false);
     expect(secondServer.closes[0]).toEqual({ code: 1000, reason: "abnormal" });
@@ -183,15 +219,12 @@ describe("LogStreamDO", () => {
       entry.doInstance.webSocketError(secondServer, new Error("boom")),
     ).resolves.toBeUndefined();
 
+    secondServer.failOnClose = false;
+    const frameCountBeforeClose = secondServer.sent.length;
     await hub.closeChannel(channel, "done");
-    const eofFrame = decodeCborFrame(secondServer.sent[secondServer.sent.length - 1]!);
-    expect(eofFrame.header).toEqual({ op: 1, t: "#control" });
-    expect(eofFrame.body).toMatchObject({
-      status: "end",
-      kind: "system",
-      content: "done",
-    });
-    expect(eofFrame.body).not.toHaveProperty("outcome");
+    // Closing the channel terminates sockets with code 1000 instead of emitting a phantom step 0 frame
+    expect(secondServer.sent.length).toBe(frameCountBeforeClose);
+    expect(secondServer.closes).toContainEqual({ code: 1000, reason: "done" });
   });
 
   it("closes terminal subscriber immediately after backfill without emitting duplicate eof", async () => {
@@ -218,9 +251,69 @@ describe("LogStreamDO", () => {
       { op: 1, t: "#data" },
       { op: 1, t: "#control" },
     ]);
-    expect(frames[1]?.body.content).toBe("complete\n");
-    expect(frames[2]?.body).toMatchObject({ status: "end" });
+    expect(frames[1]?.body).toMatchObject({ content: "complete", stream: "stdout" });
+    expect(frames[2]?.body).toMatchObject({ status: "end", content: "Step completed" });
     expect(frames[2]?.body).not.toHaveProperty("outcome");
     expect(server.closes).toEqual([{ code: 1000, reason: "pipeline finished" }]);
+  });
+
+  it("closes newly subscribed socket when isNowTerminal flips true without emitting a phantom step 0 frame", async () => {
+    const harness = createFakeLogStreamDoHarness();
+    const { upgrade } = harness;
+    const channel = "pipeline:eval-race";
+
+    const response = await upgrade({
+      request: new Request("https://ci.example.com/logs", { headers: { upgrade: "websocket" } }),
+      channelKey: channel,
+      evaluationId: "eval-race",
+      backfillFrames: [{ type: "data", cursor: 1, stream: "stdout", chunk: "tail\n" }],
+      isNowTerminal: async () => true,
+      isTerminal: false,
+    });
+    expect(response.status).toBe(101);
+    const server = harness.getInstance(channel).pairs[0]!.server;
+    const frames = server.sent.map(decodeCborFrame);
+    expect(frames).toHaveLength(1);
+    expect(frames[0]?.header).toEqual({ op: 1, t: "#data" });
+    expect(frames[0]?.body).toMatchObject({ content: "tail", stream: "stdout" });
+    expect(server.closes).toEqual([{ code: 1000, reason: "pipeline finished" }]);
+  });
+
+  it("delivers terminal control outcome without duplicate onFrame EOF when notifyFrame is false", async () => {
+    const hub = new InMemoryLogStreamHub();
+    const seenFrames: SpindleLogFrame[] = [];
+    const seenBinary: Uint8Array[] = [];
+    const closedReasons: Array<string | undefined> = [];
+    const channel = "pipeline:eval-terminal-outcome";
+
+    hub.subscribe(
+      channel,
+      (frame) => seenFrames.push(frame),
+      (reason) => closedReasons.push(reason),
+    );
+    hub.subscribeBinary(channel, (bytes) => seenBinary.push(bytes));
+
+    const terminalFrame: SpindleLogFrame = {
+      type: "control",
+      state: "eof",
+      workflow: "packages.x86_64-linux.cli",
+      step: 1,
+      kind: "user",
+      message: "cli-1.0",
+      outcome: "success",
+    };
+    await hub.broadcast(channel, terminalFrame);
+    await hub.closeChannel(channel, terminalFrame.message, { notifyFrame: false });
+
+    expect(seenFrames).toEqual([terminalFrame]);
+    expect(closedReasons).toEqual(["cli-1.0"]);
+    expect(seenBinary.map(decodeCborFrame)[0]?.body).toMatchObject({
+      workflow: "packages.x86_64-linux.cli",
+      step: 1,
+      kind: "user",
+      status: "end",
+      content: "cli-1.0",
+      outcome: "success",
+    });
   });
 });

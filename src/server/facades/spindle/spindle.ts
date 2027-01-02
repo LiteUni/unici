@@ -23,15 +23,22 @@ import {
   upsertProject,
 } from "../../db/repository.ts";
 import type { LogStreamHub, LogStreamUpgradeHandler } from "../../do/log-stream.ts";
+import { splitLogChunkLines } from "../../do/log-stream.ts";
 import { readBoundedJsonBody } from "../../http/body.ts";
 import type {
+  AttemptStatus,
   BuildStatus,
   EvalBinding,
   Evaluation,
+  FailureKind,
   Project,
   SpindleDeclareRepo,
   SpindleNotifyEvent,
 } from "../../../shared/protocol.ts";
+import {
+  parseGitHubActionsJobDrvPath,
+  type HydratedGitHubActionsJob,
+} from "../github-actions-logs.ts";
 import {
   spindleAddSecretSchema,
   spindleApprovePipelineSchema,
@@ -69,6 +76,7 @@ import {
   isTerminalEvaluationStatus,
   mapEvaluationToPipelineSummary,
   mapEvaluationToPipelineView,
+  maxBackfillLines,
   parseSlugToRepo,
   sanitizeWorkflowId,
   spindleCollapsedBuildThreshold,
@@ -80,7 +88,9 @@ import {
   zeroCommitSha,
   type SpindleWorkflowStatus,
   type SpindleWorkflowView,
+  type WorkflowBuildAttemptItem,
   type WorkflowBuildItem,
+  type WorkflowBuildOutputItem,
 } from "./mapping.ts";
 
 export interface SpindleRepoRegistration {
@@ -128,6 +138,12 @@ export interface SpindleDeps {
   }) => Promise<void>;
   onCatchupSync?: () => Promise<void>;
   onCatchupError?: (error: unknown) => void;
+  hydrateGitHubJob?: (params: {
+    evaluationId: string;
+    project: Project;
+    bindings: readonly EvalBinding[];
+    build: WorkflowBuildItem;
+  }) => Promise<HydratedGitHubActionsJob | null>;
   onRetry?: (params: {
     originalEvaluation: Evaluation;
     project: Project;
@@ -194,6 +210,30 @@ interface WorkflowBuildRow {
   status: BuildStatus;
   created_at: number;
   finished_at: number | null;
+  drv_path?: string;
+  nix_name?: string;
+  is_cached?: number;
+  failure_summary?: string | null;
+}
+
+interface BuildOutputLookupRow {
+  build_id: string;
+  name: string;
+  out_path: string;
+}
+
+interface BuildAttemptLookupRow {
+  id: string;
+  build_id: string;
+  attempt_no: number;
+  provider_id: string | null;
+  runner_name: string | null;
+  status: AttemptStatus;
+  failure_kind: FailureKind | null;
+  failure_message: string | null;
+  exit_code: number | null;
+  started_at: number;
+  finished_at: number | null;
 }
 
 interface LogChunkJoinRow {
@@ -244,6 +284,9 @@ const maxQueryLimit = 250;
 const maxCommitsFilter = 50;
 const maxWorkflowFilters = 25;
 const maxInClauseParams = 80;
+const maxOutputsPerBatch = 320;
+const maxAttemptsPerBatch = 320;
+const maxConcurrentJobHydrations = 4;
 const logChunkPageSize = 32;
 const maxTotalBackfillChunks = 500;
 const maxTotalBackfillBytes = 2 * 1024 * 1024;
@@ -300,7 +343,103 @@ function mapWorkflowBuildRow(row: WorkflowBuildRow): WorkflowBuildItem {
     status: row.status,
     createdAt: row.created_at,
     finishedAt: row.finished_at,
+    ...(row.drv_path !== undefined ? { drvPath: row.drv_path } : {}),
+    ...(row.nix_name !== undefined ? { nixName: row.nix_name } : {}),
+    ...(row.is_cached !== undefined ? { isCached: row.is_cached === 1 } : {}),
+    ...(row.failure_summary !== undefined ? { error: row.failure_summary } : {}),
   };
+}
+
+async function listBuildOutputsBatch(
+  db: SqlDatabase,
+  buildIds: readonly string[],
+): Promise<Map<string, WorkflowBuildOutputItem[]>> {
+  const result = new Map<string, WorkflowBuildOutputItem[]>();
+  for (let offset = 0; offset < buildIds.length; offset += maxInClauseParams) {
+    const batchIds = buildIds.slice(offset, offset + maxInClauseParams);
+    const placeholders = batchIds.map(() => "?").join(", ");
+    const rows = await db.all<BuildOutputLookupRow>(
+      `SELECT build_id, name, out_path
+       FROM build_outputs
+       WHERE build_id IN (${placeholders})
+       ORDER BY build_id ASC, name ASC
+       LIMIT ?`,
+      [...batchIds, maxOutputsPerBatch],
+    );
+    for (const row of rows) {
+      const group = result.get(row.build_id) ?? [];
+      group.push({ name: row.name, outPath: row.out_path });
+      result.set(row.build_id, group);
+    }
+  }
+  return result;
+}
+
+async function listBuildAttemptsBatch(
+  db: SqlDatabase,
+  buildIds: readonly string[],
+): Promise<Map<string, WorkflowBuildAttemptItem[]>> {
+  const result = new Map<string, WorkflowBuildAttemptItem[]>();
+  for (let offset = 0; offset < buildIds.length; offset += maxInClauseParams) {
+    const batchIds = buildIds.slice(offset, offset + maxInClauseParams);
+    const placeholders = batchIds.map(() => "?").join(", ");
+    const rows = await db.all<BuildAttemptLookupRow>(
+      `SELECT id, build_id, attempt_no, provider_id, runner_name, status, failure_kind,
+              SUBSTR(failure_message, 1, 512) AS failure_message, exit_code, started_at, finished_at
+       FROM attempts
+       WHERE build_id IN (${placeholders})
+       ORDER BY build_id ASC, attempt_no ASC
+       LIMIT ?`,
+      [...batchIds, maxAttemptsPerBatch],
+    );
+    for (const row of rows) {
+      const group = result.get(row.build_id) ?? [];
+      group.push({
+        id: row.id,
+        attemptNo: row.attempt_no,
+        providerId: row.provider_id,
+        runnerName: row.runner_name,
+        status: row.status,
+        failureKind: row.failure_kind,
+        failureMessage: row.failure_message,
+        exitCode: row.exit_code,
+        startedAt: row.started_at,
+        finishedAt: row.finished_at,
+      });
+      result.set(row.build_id, group);
+    }
+  }
+  return result;
+}
+
+async function listLatestFailureSummaryBatch(
+  db: SqlDatabase,
+  buildIds: readonly string[],
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  for (let offset = 0; offset < buildIds.length; offset += maxInClauseParams) {
+    const batchIds = buildIds.slice(offset, offset + maxInClauseParams);
+    const placeholders = batchIds.map(() => "?").join(", ");
+    const rows = await db.all<{ build_id: string; failure_summary: string }>(
+      `SELECT build_id, failure_summary
+       FROM (
+         SELECT a.build_id,
+                COALESCE(SUBSTR(a.failure_message, 1, 512), a.failure_kind) AS failure_summary,
+                ROW_NUMBER() OVER (PARTITION BY a.build_id ORDER BY a.attempt_no DESC) AS rn
+         FROM attempts a
+         WHERE a.build_id IN (${placeholders})
+           AND (a.failure_message IS NOT NULL OR a.failure_kind IS NOT NULL)
+       )
+       WHERE rn = 1`,
+      batchIds,
+    );
+    for (const row of rows) {
+      if (row.failure_summary) {
+        result.set(row.build_id, row.failure_summary);
+      }
+    }
+  }
+  return result;
 }
 
 async function listEvalBindingsBatch(
@@ -356,6 +495,7 @@ interface CollapsedSystemBuildRow {
   max_finished_at: number | null;
   unfinished_count: number;
   max_priority: number;
+  failed_attr_path: string | null;
 }
 
 function workflowStatusFromSqlPriority(priority: number): SpindleWorkflowStatus {
@@ -408,10 +548,19 @@ async function listWorkflowViewsBatch(
     const batchIds = smallEvalIds.slice(offset, offset + maxInClauseParams);
     const placeholders = batchIds.map(() => "?").join(", ");
     const rows = await db.all<WorkflowBuildRow>(
-      `SELECT id, evaluation_id, attr_path, system, status, created_at, finished_at
-       FROM builds
-       WHERE evaluation_id IN (${placeholders})
-       ORDER BY attr_path ASC, system ASC, id ASC`,
+      `SELECT b.id, b.evaluation_id, b.attr_path, b.system, b.status, b.created_at, b.finished_at,
+              b.drv_path, b.nix_name, b.is_cached,
+              CASE WHEN b.status IN ('failed_build', 'aborted_infra', 'dependency_failed') THEN (
+                SELECT COALESCE(SUBSTR(a.failure_message, 1, 512), a.failure_kind)
+                FROM attempts a
+                WHERE a.build_id = b.id
+                  AND (a.failure_message IS NOT NULL OR a.failure_kind IS NOT NULL)
+                ORDER BY a.attempt_no DESC
+                LIMIT 1
+              ) END AS failure_summary
+       FROM builds b
+       WHERE b.evaluation_id IN (${placeholders})
+       ORDER BY b.attr_path ASC, b.system ASC, b.id ASC`,
       batchIds,
     );
     const buildsByEval = new Map<string, WorkflowBuildItem[]>();
@@ -433,6 +582,7 @@ async function listWorkflowViewsBatch(
               MIN(created_at) AS min_created_at,
               MAX(finished_at) AS max_finished_at,
               SUM(CASE WHEN finished_at IS NULL THEN 1 ELSE 0 END) AS unfinished_count,
+              MIN(CASE WHEN status IN ('failed_build', 'aborted_infra', 'dependency_failed') THEN attr_path END) AS failed_attr_path,
               MAX(CASE status
                 WHEN 'running' THEN 7
                 WHEN 'queued' THEN 6
@@ -450,13 +600,17 @@ async function listWorkflowViewsBatch(
       batchIds,
     );
     for (const row of rows) {
+      const status = workflowStatusFromSqlPriority(Number(row.max_priority));
       const existing = result.get(row.evaluation_id) ?? [];
       existing.push({
         id: sanitizeWorkflowId(row.system),
-        status: workflowStatusFromSqlPriority(Number(row.max_priority)),
+        status,
         startedAt: new Date(row.min_created_at).toISOString(),
         ...(Number(row.unfinished_count) === 0 && row.max_finished_at !== null
           ? { finishedAt: new Date(row.max_finished_at).toISOString() }
+          : {}),
+        ...(status === "failed" && row.failed_attr_path
+          ? { error: `Failed build: ${row.failed_attr_path}` }
           : {}),
       });
       result.set(row.evaluation_id, existing);
@@ -1929,12 +2083,29 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       listEvalBindings(deps.db, found.evaluation.id),
       listBuildsForEvaluation(deps.db, found.evaluation.id),
     ]);
+    const failureSummaries = await listLatestFailureSummaryBatch(
+      deps.db,
+      builds.map((build) => build.id),
+    );
+    const enrichedBuilds: WorkflowBuildItem[] = builds.map((build) => ({
+      id: build.id,
+      attrPath: build.attrPath,
+      system: build.system,
+      status: build.status,
+      createdAt: build.createdAt,
+      finishedAt: build.finishedAt,
+      drvPath: build.drvPath,
+      nixName: build.nixName,
+      isCached: build.isCached,
+      error: failureSummaries.get(build.id) ?? null,
+      outputs: build.outputs.map((output) => ({ name: output.name, outPath: output.outPath })),
+    }));
     return c.json(
       mapEvaluationToPipelineView({
         evaluation: found.evaluation,
         project: found.project,
         bindings,
-        builds,
+        builds: enrichedBuilds,
       }),
     );
   });
@@ -2454,15 +2625,38 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       );
     }
     const buildRows = await deps.db.all<WorkflowBuildRow>(
-      `SELECT id, evaluation_id, attr_path, system, status, created_at, finished_at
-       FROM builds
-       WHERE evaluation_id = ?
-       ORDER BY attr_path ASC, system ASC, id ASC`,
+      `SELECT b.id, b.evaluation_id, b.attr_path, b.system, b.status, b.created_at, b.finished_at,
+              b.drv_path, b.nix_name, b.is_cached
+       FROM builds b
+       WHERE b.evaluation_id = ?
+       ORDER BY b.attr_path ASC, b.system ASC, b.id ASC`,
       [found.evaluation.id],
     );
     const workflowBuilds = buildRows.map(mapWorkflowBuildRow);
     const plan = assignWorkflowsAndSteps(workflowBuilds);
     const matchedAssignments = filterWorkflowBuilds(plan, workflowFilters);
+    const matchedBuildIds = matchedAssignments.map((entry) => entry.build.id);
+
+    const [outputsByBuild, attemptsByBuild] = await Promise.all([
+      listBuildOutputsBatch(deps.db, matchedBuildIds),
+      listBuildAttemptsBatch(deps.db, matchedBuildIds),
+    ]);
+    for (const assignment of matchedAssignments) {
+      const outputs = outputsByBuild.get(assignment.build.id);
+      if (outputs) {
+        assignment.build.outputs = outputs;
+      }
+      const attempts = attemptsByBuild.get(assignment.build.id);
+      if (attempts) {
+        assignment.build.attempts = attempts;
+        const latestFailed = [...attempts]
+          .toReversed()
+          .find((entry) => entry.failureMessage !== null || entry.failureKind !== null);
+        if (latestFailed) {
+          assignment.build.error = latestFailed.failureMessage ?? latestFailed.failureKind;
+        }
+      }
+    }
 
     const chunks: LogChunkRecord[] = [];
     let backfillBytes = 0;
@@ -2534,6 +2728,43 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       }
     }
 
+    const hydratedGitHubJobs = new Map<string, HydratedGitHubActionsJob>();
+    if (afterId === 0 && !plan.collapsed && deps.hydrateGitHubJob) {
+      const chunkBuildIds = new Set(chunks.map((chunk) => chunk.buildId));
+      const hydrationTargets = matchedAssignments
+        .filter(
+          (assignment) =>
+            !chunkBuildIds.has(assignment.build.id) &&
+            assignment.build.drvPath !== undefined &&
+            parseGitHubActionsJobDrvPath(assignment.build.drvPath) !== null,
+        )
+        .slice(0, maxConcurrentJobHydrations);
+      if (hydrationTargets.length > 0) {
+        const bindings = await listEvalBindings(deps.db, found.evaluation.id);
+        const results = await Promise.all(
+          hydrationTargets.map(async (assignment) => {
+            try {
+              const hydrated = await deps.hydrateGitHubJob!({
+                evaluationId: found.evaluation.id,
+                project: found.project,
+                bindings,
+                build: assignment.build,
+              });
+              return hydrated ? ([assignment.build.id, hydrated] as const) : null;
+            } catch (error) {
+              deps.onCatchupError?.(error);
+              return null;
+            }
+          }),
+        );
+        for (const result of results) {
+          if (result) {
+            hydratedGitHubJobs.set(result[0], result[1]);
+          }
+        }
+      }
+    }
+
     const isTerminal = isTerminalEvaluationStatus(found.evaluation.status);
     const backfillBinaryFrames = buildLogBackfillCborFrames({
       evaluationId: found.evaluation.id,
@@ -2547,6 +2778,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       chunks,
       publicBaseUrl: deps.config.publicBaseUrl,
       isTerminal,
+      hydratedGitHubJobs,
     });
 
     const readMissedChunks = async (cursorAfter: number): Promise<Uint8Array<ArrayBuffer>[]> => {
@@ -2615,18 +2847,52 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       if (missed.length === 0) {
         return [];
       }
-      return missed.map((chunk) => {
+      const encoded: Uint8Array<ArrayBuffer>[] = [];
+      let missedLinesEmitted = 0;
+      for (const chunk of missed) {
         const assignment = plan.stepByBuildId.get(chunk.buildId);
-        return encodeAtprotoEventFrame(
-          { op: 1, t: "#data" },
-          {
-            workflow: assignment?.workflowId ?? spindleVirtualWorkflowName,
-            step: assignment?.step ?? 0,
-            content: decodeUtf8(chunk.payload),
-            time: new Date(chunk.createdAt).toISOString(),
-          },
-        );
-      });
+        const workflow = assignment?.workflowId ?? spindleVirtualWorkflowName;
+        let step = assignment?.step ?? 1;
+        // Match backfill's per-attempt step numbering when replaying multi-attempt builds
+        if (!plan.collapsed && assignment?.build.attempts && assignment.build.attempts.length > 1) {
+          const sortedAttempts = [...assignment.build.attempts].toSorted(
+            (a, b) => a.attemptNo - b.attemptNo,
+          );
+          const idx = chunk.attemptId
+            ? sortedAttempts.findIndex((entry) => entry.id === chunk.attemptId)
+            : -1;
+          step = idx !== -1 ? idx + 1 : sortedAttempts.length;
+        }
+        const stream = chunk.stream === "stderr" ? "stderr" : "stdout";
+        const time = new Date(chunk.createdAt).toISOString();
+        for (const line of splitLogChunkLines(decodeUtf8(chunk.payload))) {
+          if (missedLinesEmitted >= maxBackfillLines) {
+            return encoded;
+          }
+          encoded.push(
+            encodeAtprotoEventFrame(
+              { op: 1, t: "#data" },
+              {
+                workflow,
+                step,
+                content: line,
+                stream,
+                time,
+              },
+            ),
+          );
+          missedLinesEmitted += 1;
+        }
+      }
+      return encoded;
+    };
+
+    const isNowTerminal = async (): Promise<boolean> => {
+      const row = await deps.db.first<{ status: Evaluation["status"] }>(
+        "SELECT status FROM evaluations WHERE id = ?",
+        [found.evaluation.id],
+      );
+      return row !== null && isTerminalEvaluationStatus(row.status);
     };
 
     return deps.logStreamUpgrade({
@@ -2637,6 +2903,7 @@ export function createSpindleRoutes(deps: SpindleDeps): Hono {
       backfillBinaryFrames,
       lastBackfillCursor: pageAfterId,
       readMissedChunks,
+      isNowTerminal,
       responseProtocol: subprotocolAuth?.responseProtocol,
       isTerminal,
     });

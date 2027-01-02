@@ -589,7 +589,9 @@ export const spindleLogControlFrameSchema = v.object({
   message: v.optional(v.string()),
   workflow: v.optional(v.string()),
   step: v.optional(v.number()),
-  outcome: v.optional(v.picklist(["success", "failure", "cancelled"])),
+  kind: v.optional(v.picklist(["user", "system"])),
+  command: v.optional(v.string()),
+  outcome: v.optional(v.picklist(["success", "failed", "failure", "cancelled"])),
 });
 
 export const spindleLogDataFrameSchema = v.object({

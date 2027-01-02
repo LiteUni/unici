@@ -11,11 +11,14 @@ import {
 import { decryptSpindleSecret } from "../../../../src/server/crypto/secret-box.ts";
 import { createNodeSqliteDatabase, runMigrations } from "../../../../src/server/db/node-sqlite.ts";
 import {
+  addEvalBinding,
   appendLogChunk,
   createAttempt,
+  findOrCreateEvaluation,
   listAttemptsForBuild,
   listBuildsForEvaluation,
   upsertBuildPlan,
+  upsertJobset,
   upsertProject,
 } from "../../../../src/server/db/repository.ts";
 import {
@@ -900,27 +903,52 @@ describe("spindle 1.20+ XRPC routes", () => {
         expect(entry).toBeInstanceOf(Uint8Array);
         return decodeAtprotoEventFrame(entry as Uint8Array);
       });
-      // First three frames are step 0 system link step (start, data, end)
+      // First four frames are step 0 system summary step (start, counts, link, end)
       expect(decoded[0]?.header).toEqual({ op: 1, t: "#control" });
       expect(decoded[0]?.body).toMatchObject({
         workflow: "x86_64-linux",
         step: 0,
         status: "start",
         kind: "system",
+        content: "Evaluation summary (10 of 16 derivations)",
       });
       expect(decoded[1]?.header).toEqual({ op: 1, t: "#data" });
-      expect(decoded[1]?.body.content).toBe(
-        `Collapsed 16 builds by system. Full details: https://${spindleHost}/eval/${evalId}\n`,
-      );
-      expect(decoded[2]?.body).toMatchObject({ step: 0, status: "end", outcome: "success" });
+      expect(decoded[1]?.body).toMatchObject({
+        step: 0,
+        stream: "stdout",
+        content: "Succeeded: 0 | Cached: 0 | Failed: 0 | Active: 10",
+      });
+      expect(decoded[2]?.body).toMatchObject({
+        step: 0,
+        stream: "stdout",
+        content: `Full evaluation matrix: https://${spindleHost}/eval/${evalId}`,
+      });
+      expect(decoded[3]?.body).toMatchObject({
+        step: 0,
+        status: "end",
+        content: "Evaluation summary (10 of 16 derivations)",
+        outcome: "success",
+      });
 
       const logFrame = decoded.find(
-        (frame) => frame.header.t === "#data" && frame.body.content === "attempt-1 start\n",
+        (frame) => frame.header.t === "#data" && frame.body.content === "attempt-1 start",
       );
       expect(logFrame).toBeDefined();
+      expect(logFrame?.body.stream).toBe("stdout");
       expect(Number(logFrame?.body.step)).toBeGreaterThanOrEqual(1);
 
-      // Live broadcast arrives as binary DAG-CBOR
+      // Every #control frame carries a non-empty step name and valid outcome enum
+      for (const frame of decoded) {
+        if (frame.header.t === "#control") {
+          expect(typeof frame.body.content).toBe("string");
+          expect(String(frame.body.content).length).toBeGreaterThan(0);
+          if (frame.body.status === "end") {
+            expect(["success", "failed"]).toContain(frame.body.outcome);
+          }
+        }
+      }
+
+      // Live broadcast arrives as per-line binary DAG-CBOR
       await h.doHarness.hub.broadcast(channelKey, {
         type: "data",
         cursor: 99,
@@ -931,7 +959,7 @@ describe("spindle 1.20+ XRPC routes", () => {
         serverSocket.sent[serverSocket.sent.length - 1] as Uint8Array,
       );
       expect(liveFrame.header).toEqual({ op: 1, t: "#data" });
-      expect(liveFrame.body.content).toBe("live-line\n");
+      expect(liveFrame.body).toMatchObject({ content: "live-line", stream: "stdout" });
 
       const cancelRes = await h.app.request("/xrpc/org.tangled.ci.cancelPipeline", {
         method: "POST",
@@ -1065,6 +1093,259 @@ describe("spindle 1.20+ XRPC routes", () => {
       expect(listRecordsCalls).toBe(2);
     } finally {
       db.close();
+    }
+  });
+
+  it("emits rich per-step frames, hydrated GHA steps, multi-attempt retries, cached summaries, and failed workflow errors", async () => {
+    const h = await setupHarness();
+    try {
+      const project = await upsertProject(h.db, {
+        slug: `${ownerDid}/widgets`,
+        displayName: "widgets",
+        forge: "tangled",
+        repoUrl: `https://${knotHost}/${ownerDid}/widgets`,
+        visibility: "public",
+      });
+      await h.db.run("UPDATE projects SET repo_did = ? WHERE id = ?", [repoDid, project.id]);
+      const jobset = await upsertJobset(h.db, {
+        projectId: project.id,
+        name: "main",
+        branch: "main",
+      });
+      const now = Date.now();
+      const { evaluation } = await findOrCreateEvaluation(h.db, {
+        projectId: project.id,
+        jobsetId: jobset.id,
+        commitSha: "b".repeat(40),
+        gitRef: "refs/heads/main",
+      });
+      await addEvalBinding(h.db, {
+        evaluationId: evaluation.id,
+        platform: "github",
+        repoFullName: "acme/widgets",
+        workflowRunId: "555001",
+      });
+      const builds = await upsertBuildPlan(h.db, {
+        evaluationId: evaluation.id,
+        projectId: project.id,
+        jobsetId: jobset.id,
+        trustTier: "trusted_only",
+        builds: [
+          {
+            attrPath: "tests",
+            system: "x86_64-linux",
+            drvPath: "job:gha:555001:1:tests",
+            nixName: "tests",
+            outputs: [],
+          },
+          {
+            attrPath: "packages.x86_64-linux.cli",
+            system: "x86_64-linux",
+            drvPath: "/nix/store/aaa-cli-1.0.drv",
+            nixName: "cli-1.0",
+            isCached: true,
+            outputs: [{ name: "out", outPath: "/nix/store/aaa-cli-1.0" }],
+          },
+          {
+            attrPath: "packages.aarch64-darwin.app",
+            system: "aarch64-darwin",
+            drvPath: "/nix/store/bbb-app-2.0.drv",
+            nixName: "app-2.0",
+            outputs: [{ name: "out", outPath: "/nix/store/bbb-app-2.0" }],
+          },
+        ],
+      });
+      const ghaBuild = builds.find((build) => build.attrPath === "tests")!;
+      const macBuild = builds.find((build) => build.attrPath === "packages.aarch64-darwin.app")!;
+
+      const a1 = await createAttempt(h.db, { buildId: macBuild.id, providerId: "gha" });
+      await h.db.run(
+        "UPDATE attempts SET status = 'infra_error', failure_kind = 'runner_not_acquired', failure_message = 'No macOS runner', runner_name = 'macos-15', finished_at = ? WHERE id = ?",
+        [now + 1000, a1.id],
+      );
+      const a2 = await createAttempt(h.db, { buildId: macBuild.id, providerId: "circleci" });
+      await h.db.run(
+        "UPDATE attempts SET status = 'build_error', failure_kind = 'drv_failed', failure_message = 'swiftc exited 1', runner_name = 'm4pro.medium', finished_at = ? WHERE id = ?",
+        [now + 2000, a2.id],
+      );
+      await appendLogChunk(h.db, {
+        buildId: macBuild.id,
+        attemptId: a2.id,
+        stream: "stderr",
+        payload: "error: missing symbol\nline two\n",
+      });
+      await h.db.run("UPDATE builds SET status = 'failed_build', finished_at = ? WHERE id = ?", [
+        now + 2000,
+        macBuild.id,
+      ]);
+      await h.db.run("UPDATE builds SET status = 'succeeded', finished_at = ? WHERE id = ?", [
+        now + 1000,
+        ghaBuild.id,
+      ]);
+      await h.db.run("UPDATE evaluations SET status = 'failed', finished_at = ? WHERE id = ?", [
+        now + 2000,
+        evaluation.id,
+      ]);
+
+      // Build a dedicated app with hydrateGitHubJob wired
+      const richApp = createSpindleRoutes({
+        db: h.db,
+        config: loadServerConfig({
+          UNICI_PUBLIC_BASE_URL: `https://${spindleHost}`,
+          UNICI_SPINDLE_ENABLED: "true",
+          UNICI_SPINDLE_HOSTNAME: spindleHost,
+          UNICI_SPINDLE_ADMISSION: "allowlist",
+          UNICI_SPINDLE_ALLOWED_DIDS: ownerDid,
+        }),
+        logStreamHub: h.doHarness.hub,
+        logStreamUpgrade: h.doHarness.upgrade,
+        hydrateGitHubJob: async ({ build }) =>
+          build.id === ghaBuild.id
+            ? {
+                jobId: 901,
+                jobName: "Test flake",
+                htmlUrl: "https://github.com/acme/widgets/actions/runs/555001/job/901",
+                runnerName: "ubuntu-latest",
+                status: "completed",
+                conclusion: "success",
+                steps: [
+                  {
+                    name: "Set up job",
+                    kind: "system",
+                    status: "completed",
+                    outcome: "success",
+                    startedAtIso: new Date(now).toISOString(),
+                    finishedAtIso: new Date(now + 100).toISOString(),
+                    lines: [
+                      {
+                        content: "Current runner version: '2.320.0'",
+                        stream: "stdout",
+                        timeIso: new Date(now).toISOString(),
+                      },
+                    ],
+                  },
+                  {
+                    name: "Check flake",
+                    kind: "user",
+                    command: "nix flake check",
+                    status: "completed",
+                    outcome: "success",
+                    startedAtIso: new Date(now + 100).toISOString(),
+                    finishedAtIso: new Date(now + 900).toISOString(),
+                    lines: [
+                      {
+                        content: "\x1b[32mall checks passed\x1b[0m",
+                        stream: "stdout",
+                        timeIso: new Date(now + 500).toISOString(),
+                      },
+                    ],
+                  },
+                ],
+              }
+            : null,
+      });
+
+      const pipelineRes = await richApp.request(
+        `/xrpc/org.tangled.ci.getPipeline?repo=${encodeURIComponent(repoDid)}&pipeline=${encodeURIComponent(evaluation.id)}`,
+      );
+      expect(pipelineRes.status).toBe(200);
+      const pipelineView = (await pipelineRes.json()) as SpindlePipelineView;
+      const failedWorkflow = pipelineView.workflows.find(
+        (wf) => wf.id === "packages.aarch64-darwin.app",
+      );
+      expect(failedWorkflow?.status).toBe("failed");
+      expect(failedWorkflow?.error).toBe("swiftc exited 1");
+
+      const queryRes = await richApp.request(
+        `/xrpc/org.tangled.ci.queryPipelines?repo=${encodeURIComponent(repoDid)}`,
+      );
+      const queryJson = (await queryRes.json()) as { pipelines: SpindlePipelineView[] };
+      expect(
+        queryJson.pipelines[0]?.workflows.find((wf) => wf.id === "packages.aarch64-darwin.app")
+          ?.error,
+      ).toBe("swiftc exited 1");
+
+      const wsRes = await richApp.request(
+        `/xrpc/org.tangled.ci.subscribePipelineLogs?repo=${encodeURIComponent(repoDid)}&pipeline=${encodeURIComponent(evaluation.id)}`,
+        { headers: { upgrade: "websocket" } },
+      );
+      expect(wsRes.status).toBe(101);
+      const channelKey = buildPipelineChannelKey(evaluation.id);
+      const frames = h.doHarness
+        .getInstance(channelKey)
+        .pairs[0]!.server.sent.map((entry: string | Uint8Array) =>
+          decodeAtprotoEventFrame(entry as Uint8Array),
+        );
+
+      // Hydrated GitHub Actions steps appear with real names and command
+      const checkStart = frames.find(
+        (frame) =>
+          frame.header.t === "#control" &&
+          frame.body.workflow === "tests" &&
+          frame.body.content === "Check flake" &&
+          frame.body.status === "start",
+      );
+      expect(checkStart?.body).toMatchObject({
+        step: 2,
+        kind: "user",
+        command: "nix flake check",
+      });
+      expect(
+        frames.some(
+          (frame) =>
+            frame.header.t === "#data" &&
+            frame.body.workflow === "tests" &&
+            frame.body.content === "\x1b[32mall checks passed\x1b[0m" &&
+            frame.body.stream === "stdout",
+        ),
+      ).toBe(true);
+
+      // Cached derivation emits non-empty summary with realized store path and step 1 per workflow
+      const cachedStart = frames.find(
+        (frame) =>
+          frame.header.t === "#control" &&
+          frame.body.workflow === "packages.x86_64-linux.cli" &&
+          frame.body.status === "start",
+      );
+      expect(cachedStart?.body).toMatchObject({
+        step: 1,
+        content: "Substitute cli-1.0 (x86_64-linux)",
+        command: "nix build '/nix/store/aaa-cli-1.0.drv^*'",
+      });
+      expect(
+        frames.some(
+          (frame) =>
+            frame.header.t === "#data" &&
+            frame.body.workflow === "packages.x86_64-linux.cli" &&
+            frame.body.content === "Output (out): /nix/store/aaa-cli-1.0",
+        ),
+      ).toBe(true);
+
+      // Multi-attempt build renders each attempt as its own step with strict outcome: "failed"
+      const macEnds = frames.filter(
+        (frame) =>
+          frame.header.t === "#control" &&
+          frame.body.workflow === "packages.aarch64-darwin.app" &&
+          frame.body.status === "end",
+      );
+      expect(macEnds).toHaveLength(2);
+      expect(macEnds[0]?.body).toMatchObject({ step: 1, outcome: "failed" });
+      expect(String(macEnds[0]?.body.content)).toContain("Attempt #1 · gha / macos-15");
+      expect(macEnds[1]?.body).toMatchObject({ step: 2, outcome: "failed" });
+      expect(String(macEnds[1]?.body.content)).toContain("Attempt #2 · circleci / m4pro.medium");
+      expect(
+        frames
+          .filter(
+            (frame) =>
+              frame.header.t === "#data" &&
+              frame.body.workflow === "packages.aarch64-darwin.app" &&
+              frame.body.step === 2 &&
+              frame.body.stream === "stderr",
+          )
+          .map((frame) => frame.body.content),
+      ).toEqual(["error: missing symbol", "line two", "\x1b[31mError: swiftc exited 1\x1b[0m"]);
+    } finally {
+      h.db.close();
     }
   });
 });

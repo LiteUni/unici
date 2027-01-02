@@ -13,7 +13,7 @@ import { createNodeSqliteDatabase, runMigrations } from "../server/db/node-sqlit
 import type { SqlDatabase } from "../server/db/database.ts";
 import {
   InMemoryLogStreamHub,
-  encodeSpindleLogFrameToCbor,
+  encodeSpindleLogFramesToCbor,
   normalizeResponseProtocol,
   type LogStreamUpgradeHandler,
   type LogStreamUpgradeParams,
@@ -188,7 +188,7 @@ function attachNodeWebSocketSession(params: {
 
   const frames =
     plan.backfillBinaryFrames ??
-    plan.backfillFrames.map((frame) => encodeSpindleLogFrameToCbor(frame));
+    plan.backfillFrames.flatMap((frame) => encodeSpindleLogFramesToCbor(frame));
   for (const payload of frames) {
     if (!writeBoundedFrame(payload)) {
       return;
@@ -417,6 +417,20 @@ function createSafeHttpsFetch(maxResponseBytes = maxPinnedFetchBytes): typeof fe
           const status = res.statusCode ?? 502;
           if (status >= 300 && status < 400) {
             res.resume();
+            if (init?.redirect === "manual") {
+              const redirectHeaders = new Headers();
+              for (const [key, value] of Object.entries(res.headers)) {
+                if (Array.isArray(value)) {
+                  for (const item of value) {
+                    redirectHeaders.append(key, item);
+                  }
+                } else if (typeof value === "string") {
+                  redirectHeaders.set(key, value);
+                }
+              }
+              resolveResponse(new Response(null, { status, headers: redirectHeaders }));
+              return;
+            }
             rejectResponse(new Error(`Outbound fetch redirect blocked: HTTP ${status}`));
             return;
           }

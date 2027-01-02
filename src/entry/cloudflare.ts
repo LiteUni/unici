@@ -11,6 +11,7 @@ import {
   type DurableObjectNamespaceLike,
   type DurableObjectStateLike,
 } from "../server/do/log-stream.ts";
+import { createGitHubActionsJobHydrator } from "../server/facades/github-actions-logs.ts";
 import {
   createGitHubAppTokenProvider,
   type GitHubAppTokenProvider,
@@ -25,6 +26,7 @@ const scheduledJetstreamBudgetMs = 250;
 // Reuse GitHub installation tokens and immutable repo file results across requests in the same isolate
 const workerFlakeLockCache = new Map<string, string | null>();
 const workerFallbackPolicyCache = new Map<string, string | null>();
+const workerGitHubJobHydrator = createGitHubActionsJobHydrator();
 let cachedTokenProvider: { key: string; provider: GitHubAppTokenProvider } | null = null;
 
 function getWorkerGithubAppTokens(
@@ -173,6 +175,7 @@ export default {
         config,
         envLookup: buildEnvLookup(env),
         githubAppTokens: getWorkerGithubAppTokens(config),
+        gitHubJobHydrator: workerGitHubJobHydrator,
         flakeLockCache: workerFlakeLockCache,
         fallbackPolicyCache: workerFallbackPolicyCache,
         logStreamHub: createDurableObjectLogStreamHub(env.LOG_STREAM),

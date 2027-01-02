@@ -7,43 +7,99 @@ import { encodeAtprotoEventFrame } from "../crypto/cbor.ts";
 const allowedResponseProtocols = new Set(["tangled.token"]);
 const defaultCborWorkflow = "nix-flake";
 
+export function splitLogChunkLines(raw: string): string[] {
+  if (raw.length === 0) {
+    return [];
+  }
+  const stripped = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  const normalized = stripped.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+  const lines = normalized.split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  return lines;
+}
+
+export function normalizeSpindleStepOutcome(
+  outcome: "success" | "failed" | "failure" | "cancelled" | undefined,
+): "success" | "failed" | undefined {
+  if (outcome === undefined) {
+    return undefined;
+  }
+  return outcome === "success" ? "success" : "failed";
+}
+
+export function encodeSpindleLogFramesToCbor(
+  frame: SpindleLogFrame,
+  defaults?: { workflow?: string; step?: number },
+): Uint8Array<ArrayBuffer>[] {
+  const workflow = frame.workflow ?? defaults?.workflow ?? defaultCborWorkflow;
+  const step = frame.step ?? defaults?.step ?? 1;
+  if (frame.type === "data") {
+    const stream = frame.stream === "stderr" ? "stderr" : "stdout";
+    const time = new Date(frame.timestamp ?? Date.now()).toISOString();
+    return splitLogChunkLines(frame.chunk).map((line) =>
+      encodeAtprotoEventFrame(
+        { op: 1, t: "#data" },
+        {
+          workflow,
+          step,
+          content: line,
+          stream,
+          time,
+        },
+      ),
+    );
+  }
+  if (frame.state === "error") {
+    return [
+      encodeAtprotoEventFrame(
+        { op: -1 },
+        {
+          error: "StreamError",
+          message: frame.message ?? "stream error",
+        },
+      ),
+    ];
+  }
+  const isEnd = frame.state === "eof";
+  const outcome = isEnd ? normalizeSpindleStepOutcome(frame.outcome) : undefined;
+  return [
+    encodeAtprotoEventFrame(
+      { op: 1, t: "#control" },
+      {
+        workflow,
+        step,
+        status: isEnd ? "end" : "start",
+        kind: frame.kind ?? "system",
+        content: frame.message ?? (isEnd ? "Step completed" : "Step started"),
+        ...(frame.command ? { command: frame.command } : {}),
+        ...(outcome !== undefined ? { outcome } : {}),
+        time: new Date().toISOString(),
+      },
+    ),
+  ];
+}
+
 export function encodeSpindleLogFrameToCbor(
   frame: SpindleLogFrame,
   defaults?: { workflow?: string; step?: number },
 ): Uint8Array<ArrayBuffer> {
+  const frames = encodeSpindleLogFramesToCbor(frame, defaults);
+  if (frames.length > 0) {
+    return frames[0]!;
+  }
   const workflow = frame.workflow ?? defaults?.workflow ?? defaultCborWorkflow;
-  const step = frame.step ?? defaults?.step ?? 0;
-  if (frame.type === "data") {
-    return encodeAtprotoEventFrame(
-      { op: 1, t: "#data" },
-      {
-        workflow,
-        step,
-        content: frame.chunk,
-        time: new Date(frame.timestamp ?? Date.now()).toISOString(),
-      },
-    );
-  }
-  if (frame.state === "error") {
-    return encodeAtprotoEventFrame(
-      { op: -1 },
-      {
-        error: "StreamError",
-        message: frame.message ?? "stream error",
-      },
-    );
-  }
-  const isEnd = frame.state === "eof";
+  const step = frame.step ?? defaults?.step ?? 1;
+  const timestamp = frame.type === "data" ? (frame.timestamp ?? Date.now()) : Date.now();
   return encodeAtprotoEventFrame(
-    { op: 1, t: "#control" },
+    { op: 1, t: "#data" },
     {
       workflow,
       step,
-      status: isEnd ? "end" : "start",
-      kind: "system",
-      ...(frame.message !== undefined ? { content: frame.message } : {}),
-      ...(isEnd && frame.outcome !== undefined ? { outcome: frame.outcome } : {}),
-      time: new Date().toISOString(),
+      content: "",
+      stream: "stdout",
+      time: new Date(timestamp).toISOString(),
     },
   );
 }
@@ -51,7 +107,11 @@ export function encodeSpindleLogFrameToCbor(
 export interface LogStreamHub {
   broadcast(channelKey: string, frame: SpindleLogFrame): Promise<void>;
   broadcastBatch?(channelKey: string, frames: readonly SpindleLogFrame[]): Promise<void>;
-  closeChannel(channelKey: string, reason?: string): Promise<void>;
+  closeChannel(
+    channelKey: string,
+    reason?: string,
+    options?: { notifyFrame?: boolean },
+  ): Promise<void>;
 }
 
 export type LogStreamSubscriber = (frame: SpindleLogFrame) => void;
@@ -66,6 +126,7 @@ export interface LogStreamUpgradeParams {
   backfillBinaryFrames?: readonly Uint8Array[];
   lastBackfillCursor?: number;
   readMissedChunks?: (afterCursor: number) => Promise<Uint8Array<ArrayBuffer>[]>;
+  isNowTerminal?: () => Promise<boolean>;
   responseProtocol?: string;
   isTerminal: boolean;
 }
@@ -126,16 +187,18 @@ export class InMemoryLogStreamHub implements LogStreamHub {
     if (!subscribers || frames.length === 0) {
       return;
     }
-    let encoded: Uint8Array<ArrayBuffer>[] | null = null;
+    let encodedByFrame: Uint8Array<ArrayBuffer>[][] | null = null;
     for (const entry of subscribers) {
       if (entry.onBinary) {
-        encoded ??= frames.map((frame) => encodeSpindleLogFrameToCbor(frame));
+        encodedByFrame ??= frames.map((frame) => encodeSpindleLogFramesToCbor(frame));
       }
       for (let i = 0; i < frames.length; i += 1) {
         try {
           entry.onFrame?.(frames[i]!);
-          if (entry.onBinary && encoded) {
-            entry.onBinary(encoded[i]!);
+          if (entry.onBinary && encodedByFrame) {
+            for (const bytes of encodedByFrame[i]!) {
+              entry.onBinary(bytes);
+            }
           }
         } catch {
           subscribers.delete(entry);
@@ -148,23 +211,28 @@ export class InMemoryLogStreamHub implements LogStreamHub {
     }
   }
 
-  async closeChannel(channelKey: string, reason?: string): Promise<void> {
+  async closeChannel(
+    channelKey: string,
+    reason?: string,
+    options?: { notifyFrame?: boolean },
+  ): Promise<void> {
     const subscribers = this.channels.get(channelKey);
     if (!subscribers) {
       return;
     }
     this.channels.delete(channelKey);
+    const notifyFrame = options?.notifyFrame ?? true;
     const eofFrame: SpindleLogFrame =
       reason === undefined
         ? { type: "control", state: "eof" }
         : { type: "control", state: "eof", message: reason };
-    const encodedEof = encodeSpindleLogFrameToCbor(eofFrame);
     for (const entry of subscribers) {
-      try {
-        entry.onFrame?.(eofFrame);
-        entry.onBinary?.(encodedEof);
-      } catch {
-        // Ignore broken listeners while draining channel close
+      if (notifyFrame) {
+        try {
+          entry.onFrame?.(eofFrame);
+        } catch {
+          // Ignore broken listeners while draining channel close
+        }
       }
       try {
         entry.onClose?.(reason);
@@ -225,7 +293,7 @@ const closePayloadSchema = v.object({
   channel: channelSchema,
   targetTag: v.optional(channelSchema),
   reason: v.optional(v.pipe(v.string(), v.maxLength(120))),
-  emitEof: v.optional(v.boolean(), true),
+  emitEof: v.optional(v.boolean(), false),
 });
 
 function defaultCreateWebSocketPair(): { 0: WebSocketLike; 1: WebSocketLike } {
@@ -382,11 +450,11 @@ export class LogStreamDO {
       }
     }
     if (parsed.output.frame !== undefined) {
-      serialized.push(encodeSpindleLogFrameToCbor(parsed.output.frame));
+      serialized.push(...encodeSpindleLogFramesToCbor(parsed.output.frame));
     }
     if (parsed.output.frames !== undefined) {
       for (const frame of parsed.output.frames) {
-        serialized.push(encodeSpindleLogFrameToCbor(frame));
+        serialized.push(...encodeSpindleLogFramesToCbor(frame));
       }
     }
     if (serialized.length === 0) {
@@ -575,6 +643,7 @@ export function createDurableObjectLogStreamUpgrade(
     backfillBinaryFrames,
     lastBackfillCursor,
     readMissedChunks,
+    isNowTerminal,
     responseProtocol,
     isTerminal,
   }) => {
@@ -653,9 +722,14 @@ export function createDurableObjectLogStreamUpgrade(
       }
     }
 
-    if (isTerminal) {
+    let shouldClose = isTerminal;
+    if (!shouldClose && isNowTerminal) {
+      shouldClose = await isNowTerminal();
+    }
+    if (shouldClose) {
       const lastFrame = backfillFrames[backfillFrames.length - 1];
       const alreadyHasEof =
+        !isTerminal ||
         backfillBinaryFrames !== undefined ||
         (lastFrame?.type === "control" && lastFrame.state === "eof");
       await stub.fetch("https://log-stream.internal/close", {

@@ -17,7 +17,12 @@ import {
 } from "../../../src/server/db/repository.ts";
 import { createGithubIngestRoutes } from "../../../src/server/ingest/github-oidc.ts";
 import type { ComputeProvider } from "../../../src/server/providers/provider.ts";
-import { encodeBase64Url, encodeJsonBase64Url, encodeUtf8 } from "../../../src/shared/encoding.ts";
+import {
+  decodeUtf8,
+  encodeBase64Url,
+  encodeJsonBase64Url,
+  encodeUtf8,
+} from "../../../src/shared/encoding.ts";
 import type { SpindleLogFrame } from "../../../src/shared/protocol.ts";
 
 async function createTestOidcSigner() {
@@ -1262,5 +1267,130 @@ describe("github OIDC ingest and claim-token routes", () => {
     expect(
       ((await failedWhileQueued.json()) as { evaluation: { status: string } }).evaluation.status,
     ).toBe("failed");
+  });
+
+  it("attributes unattributed multi-derivation build log chunks to builds and emits eof when /ingest/complete transitions to terminal", async () => {
+    clearJwksCache();
+    const { sign, jwksFetch } = await createTestOidcSigner();
+    const db = createNodeSqliteDatabase(":memory:");
+    await runMigrations(db);
+    const project = await upsertProject(db, {
+      slug: "acme/multi",
+      displayName: "acme/multi",
+      forge: "github",
+      repoUrl: "https://github.com/acme/multi",
+      defaultBranch: "main",
+    });
+    await db.run("UPDATE projects SET default_branch_confirmed = 1 WHERE id = ?", [project.id]);
+    const config = loadServerConfig({
+      UNICI_PUBLIC_BASE_URL: "https://ci.example.com",
+    });
+    const frames: Array<{ evaluationId: string; frame: SpindleLogFrame }> = [];
+    const app = createGithubIngestRoutes({
+      db,
+      config,
+      fetchImpl: jwksFetch,
+      onLogFrame: async (evaluationId, frame) => {
+        frames.push({ evaluationId, frame });
+      },
+    });
+    const token = await sign({
+      repository: "acme/multi",
+      repository_id: "99",
+      run_id: "700",
+      run_attempt: "1",
+      sha: "c".repeat(40),
+      ref: "refs/heads/main",
+    });
+    const planResp = await app.request("/api/v1/ingest/plan", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        projectSlug: "acme/multi",
+        jobsetName: "main",
+        commitSha: "c".repeat(40),
+        builds: [
+          {
+            attrPath: "packages.x86_64-linux.alpha",
+            system: "x86_64-linux",
+            drvPath: "/nix/store/111-alpha-1.0.drv",
+            nixName: "alpha-1.0",
+            outputs: [{ name: "out", outPath: "/nix/store/111-alpha-1.0" }],
+          },
+          {
+            attrPath: "packages.x86_64-linux.beta",
+            system: "x86_64-linux",
+            drvPath: "/nix/store/222-beta-2.0.drv",
+            nixName: "beta-2.0",
+            outputs: [{ name: "out", outPath: "/nix/store/222-beta-2.0" }],
+          },
+        ],
+      }),
+    });
+    expect(planResp.status).toBe(201);
+    const planData = (await planResp.json()) as {
+      evaluationId: string;
+      builds: Array<{ id: string; drvPath: string }>;
+    };
+    const alpha = planData.builds.find((b) => b.drvPath === "/nix/store/111-alpha-1.0.drv")!;
+    const beta = planData.builds.find((b) => b.drvPath === "/nix/store/222-beta-2.0.drv")!;
+
+    const eventResp = await app.request("/api/v1/ingest/events", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        evaluationId: planData.evaluationId,
+        events: [
+          {
+            stream: "stdout",
+            chunk: [
+              "building '/nix/store/111-alpha-1.0.drv'",
+              "alpha-line",
+              "beta> compiling beta",
+              '@nix {"action":"msg","drv":"/nix/store/111-alpha-1.0.drv","msg":"done"}',
+            ].join("\n"),
+          },
+        ],
+      }),
+    });
+    expect(eventResp.status).toBe(200);
+    const eventJson = (await eventResp.json()) as { appendedChunks: number };
+    expect(eventJson.appendedChunks).toBe(3);
+
+    const alphaChunks = await readLogChunks(db, { buildId: alpha.id });
+    const betaChunks = await readLogChunks(db, { buildId: beta.id });
+    expect(alphaChunks.map((chunk) => decodeUtf8(chunk.payload)).join("")).toContain("alpha-line");
+    expect(alphaChunks.map((chunk) => decodeUtf8(chunk.payload)).join("")).toContain(
+      '"drv":"/nix/store/111-alpha-1.0.drv"',
+    );
+    expect(betaChunks.map((chunk) => decodeUtf8(chunk.payload)).join("")).toBe(
+      "beta> compiling beta\n",
+    );
+
+    await db.run("UPDATE builds SET status = 'succeeded' WHERE evaluation_id = ?", [
+      planData.evaluationId,
+    ]);
+    const completeResp = await app.request("/api/v1/ingest/complete", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        evaluationId: planData.evaluationId,
+        status: "succeeded",
+      }),
+    });
+    expect(completeResp.status).toBe(200);
+    expect(
+      frames.some(
+        (entry) =>
+          entry.evaluationId === planData.evaluationId &&
+          entry.frame.type === "control" &&
+          entry.frame.state === "eof" &&
+          entry.frame.outcome === "success" &&
+          entry.frame.kind === "user" &&
+          entry.frame.workflow !== undefined &&
+          entry.frame.step === 1 &&
+          entry.frame.message !== undefined,
+      ),
+    ).toBe(true);
   });
 });
